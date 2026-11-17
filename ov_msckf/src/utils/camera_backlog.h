@@ -5,8 +5,32 @@
 #include <cmath>
 #include <cstddef>
 #include <limits>
+#include <utility>
 
 namespace ov_msckf {
+// Select one unread observation of this stream (or pair) under the queue lock.
+// A callback can reach this lock after a newer callback even when source stamps
+// are ordered. Keep the newer candidate and never resurrect the delayed one.
+template <class Queue, class Frame>
+bool enqueue_latest_camera(Queue &queue, Frame incoming, std::size_t &removed) {
+  removed = 0;
+  for (const auto &pending : queue) {
+    if (pending.sensor_ids == incoming.sensor_ids && pending.timestamp > incoming.timestamp)
+      return false;
+  }
+  for (auto it = queue.begin(); it != queue.end();) {
+    if (it->sensor_ids == incoming.sensor_ids && it->timestamp <= incoming.timestamp) {
+      removed += it->sensor_ids.size();
+      it = queue.erase(it);
+    } else {
+      ++it;
+    }
+  }
+  const auto where = std::upper_bound(queue.begin(), queue.end(), incoming);
+  queue.insert(where, std::move(incoming));
+  return true;
+}
+
 // Discard synchronized time groups together, never a single camera from a group.
 // A cutoff is retained so late-arriving members cannot resurrect a dropped group.
 template <class Queue>

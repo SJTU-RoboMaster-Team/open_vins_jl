@@ -19,6 +19,11 @@ details on what the system supports.
 * Getting started guide - https://docs.openvins.com/getting-started.html
 * Publication reference - https://pgeneva.com/downloads/papers/Geneva2020ICRA.pdf
 
+## Project-specific ROS1 changes
+
+The project ROS1 image-input modes and pending-frame scheduling changes are documented in
+[ROS1 image-flow changes](docs/ros1-image-flow.md), including their purpose, affected files, validation and limits.
+
 ## News / Events
 
 * **May 11, 2023** - Inertial intrinsic support released as part of v2.7 along with a few bug fixes and improvements to stereo KLT tracking. Please check out the [release page](https://github.com/rpng/open_vins/releases/tag/v2.7) for details.

@@ -20,6 +20,7 @@
  */
 
 #include "ROS1Visualizer.h"
+#include <limits>
 
 #include "core/VioManager.h"
 #include "ros/ROSVisualizerHelper.h"
@@ -58,6 +59,13 @@ ROS1Visualizer::ROS1Visualizer(std::shared_ptr<ros::NodeHandle> nh, std::shared_
   async_subs_ = options.use_multi_threading_subs || imu_dedicated_callback_queue_;
   async_pubs_ = options.use_multi_threading_pubs;
   expected_cameras_ = options.state_options.num_cameras;
+  std::string image_flow_mode;
+  nh->param<std::string>("image_flow_mode", image_flow_mode, "reference");
+  if (image_flow_mode != "reference" && image_flow_mode != "efficient")
+    throw std::invalid_argument("image_flow_mode must be reference or efficient");
+  efficient_camera_flow_ = image_flow_mode == "efficient";
+  if (efficient_camera_flow_ && expected_cameras_ > 2)
+    throw std::invalid_argument("efficient image flow supports one or two cameras");
   range_aid_enabled_ = options.use_range_aid;
   range_topic_ = options.range_topic;
   nh->param<bool>("stereo_points_enabled", stereo_points_enabled_, false);
@@ -480,6 +488,11 @@ void ROS1Visualizer::publish_recording_diagnostics(const ros::WallTimerEvent &) 
   }
   add("queue_dropped_images", camera_queue_dropped_.load());
   add("queue_expired_images", camera_queue_expired_.load());
+  add("camera_input_mode", camera_input_mode_);
+  add("image_flow_mode", efficient_camera_flow_ ? "efficient" : "reference");
+  add("camera_flow_replaced", camera_flow_replaced_.load());
+  add("camera_pair_rejected", camera_pair_rejected_.load());
+  add("camera_late_images", camera_late_images_.load());
   add("camera_queue_max_age_s", camera_queue_max_age_s_);
   {
     std::unique_lock<std::mutex> lock(_app->get_state_mutex(), std::try_to_lock);
@@ -547,6 +560,21 @@ void ROS1Visualizer::setup_subscribers(std::shared_ptr<ov_core::YamlParser> pars
     throw std::logic_error("ROS1Visualizer::setup_subscribers may only be called once");
   subscribers_setup_ = true;
 
+  parser->parse_config("camera_input_mode", camera_input_mode_, false);
+  parser->parse_config("camera_pair_tolerance_s", camera_pair_tolerance_s_, false);
+  if (camera_input_mode_ != "legacy" && camera_input_mode_ != "independent" && camera_input_mode_ != "paired")
+    throw std::invalid_argument("camera_input_mode must be independent or paired (legacy for old profiles)");
+  if (!std::isfinite(camera_pair_tolerance_s_) || camera_pair_tolerance_s_ < 0 ||
+      camera_pair_tolerance_s_ > static_cast<double>(std::numeric_limits<int32_t>::max()))
+    throw std::invalid_argument("camera_pair_tolerance_s must be finite, non-negative and fit a ROS duration");
+  camera_pair_tolerance_ns_ = ros::Duration(camera_pair_tolerance_s_).toNSec();
+  if (camera_input_mode_ == "paired" && expected_cameras_ != 2)
+    throw std::invalid_argument("paired camera input requires exactly two cameras");
+  if (camera_input_mode_ == "independent" && _app->get_params().use_stereo)
+    throw std::invalid_argument("independent camera input requires use_stereo=false");
+  if (camera_input_mode_ != "legacy") camera_sync_tolerance_s_ = 0.0;
+  PRINT_INFO("ROS1 camera input: mode=%s pair_tolerance_s=%.6f\n", camera_input_mode_.c_str(), camera_pair_tolerance_s_);
+
   // Create imu subscriber (handle legacy ros param info)
   std::string topic_imu;
   _nh->param<std::string>("topic_imu", topic_imu, "/imu0");
@@ -576,7 +604,7 @@ void ROS1Visualizer::setup_subscribers(std::shared_ptr<ov_core::YamlParser> pars
 
   // Logic for sync stereo subscriber
   // https://answers.ros.org/question/96346/subscribe-to-two-image_raws-with-one-function/?answer=96491#post-id-96491
-  if (expected_cameras_ == 2) {
+  if (expected_cameras_ == 2 && camera_input_mode_ != "independent") {
     // Read in the topics
     std::string cam_topic0, cam_topic1;
     _nh->param<std::string>("topic_camera" + std::to_string(0), cam_topic0, "/cam" + std::to_string(0) + "/image_raw");
@@ -1003,13 +1031,13 @@ void ROS1Visualizer::process_camera_queue() {
       std::map<int, bool> unique_ids;
       for (const auto &camera : camera_queue)
         unique_ids[camera.sensor_ids.front()] = true;
-      const size_t streams = expected_cameras_ == 2 ? 1 : expected_cameras_;
+      const size_t streams = camera_input_mode_ == "independent" || expected_cameras_ == 2 ? 1 : expected_cameras_;
       if (unique_ids.size() < streams)
         return;
       const auto &first = camera_queue.front();
       update_input = first;
       std::vector<size_t> consumed{0};
-      if (camera_sync_tolerance_s_ > 0 && expected_cameras_ > 2 && first.sensor_ids.size() == 1) {
+      if (camera_input_mode_ == "legacy" && camera_sync_tolerance_s_ > 0 && expected_cameras_ > 2 && first.sensor_ids.size() == 1) {
         const double group_end = first.timestamp + camera_sync_tolerance_s_;
         std::map<int, size_t> members;
         std::map<int, double> latest;
@@ -1085,6 +1113,14 @@ void ROS1Visualizer::process_camera_queue() {
       camera_dropped_through_ = std::max(camera_dropped_through_, update_input.timestamp + camera_sync_tolerance_s_);
       camera_queue_dropped_.fetch_add(update_input.images.size(), std::memory_order_relaxed);
       camera_queue_expired_.fetch_add(update_input.images.size(), std::memory_order_relaxed);
+      continue;
+    }
+    // A late camera must be rejected before KLT changes its per-camera history.
+    // Equal timestamps are valid independent observations at the same state time.
+    if (camera_input_mode_ != "legacy" && _app->initialized_estimator() &&
+        update_message.timestamp < _app->get_state()->_timestamp) {
+      camera_late_images_.fetch_add(update_input.images.size(), std::memory_order_relaxed);
+      camera_queue_dropped_.fetch_add(update_input.images.size(), std::memory_order_relaxed);
       continue;
     }
     const bool need_depth = it_pub_loop_img_depth.getNumSubscribers() != 0 ||
@@ -1180,12 +1216,24 @@ void ROS1Visualizer::enqueue_camera(CameraInput message, const char *phase) {
   {
     std::lock_guard<std::mutex> lock(camera_queue_mtx);
     record_timing(camera_queue_lock_timing_, phase, start, timestamp);
-    if (timestamp <= camera_dropped_through_) {
+    // Only the legacy multi-message grouping needs a shared group watermark.
+    // Independent streams use their own ingress ordering and the actual age/state gates.
+    if (camera_input_mode_ == "legacy" && timestamp <= camera_dropped_through_) {
       camera_queue_dropped_.fetch_add(1, std::memory_order_relaxed);
       return;
     }
-    const auto where = std::upper_bound(camera_queue.begin(), camera_queue.end(), message);
-    camera_queue.insert(where, std::move(message));
+    if (efficient_camera_flow_) {
+      std::size_t replaced = 0;
+      if (!enqueue_latest_camera(camera_queue, std::move(message), replaced)) {
+        camera_queue_dropped_.fetch_add(1, std::memory_order_relaxed);
+        return;
+      }
+      camera_flow_replaced_.fetch_add(replaced, std::memory_order_relaxed);
+      camera_queue_dropped_.fetch_add(replaced, std::memory_order_relaxed);
+    } else {
+      const auto where = std::upper_bound(camera_queue.begin(), camera_queue.end(), message);
+      camera_queue.insert(where, std::move(message));
+    }
     trim_camera_queue(ros::Time::now().toSec());
     update_timing_max(camera_queue_peak_, camera_queue.size());
     ++camera_queue_generation_;
@@ -1218,6 +1266,16 @@ void ROS1Visualizer::callback_stereo(const sensor_msgs::ImageConstPtr &msg0, con
   if (stopping_.load())
     return;
 
+  if (camera_input_mode_ == "paired") {
+    const int64_t separation = static_cast<int64_t>(msg0->header.stamp.toNSec()) -
+                               static_cast<int64_t>(msg1->header.stamp.toNSec());
+    if (std::abs(separation) > camera_pair_tolerance_ns_) {
+      camera_pair_rejected_.fetch_add(1, std::memory_order_relaxed);
+      camera_queue_dropped_.fetch_add(2, std::memory_order_relaxed);
+      return;
+    }
+  }
+
   // Check if we should drop this image
   double timestamp = msg0->header.stamp.toSec();
   double time_delta = camera_min_interval_s_;
@@ -1227,6 +1285,7 @@ void ROS1Visualizer::callback_stereo(const sensor_msgs::ImageConstPtr &msg0, con
       return;
     }
     camera_last_timestamp[cam_id0] = timestamp;
+    if (camera_input_mode_ == "paired") camera_last_timestamp[cam_id1] = msg1->header.stamp.toSec();
   }
 
   CameraInput message;

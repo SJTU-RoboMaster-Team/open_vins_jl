@@ -3,9 +3,38 @@
 #include <gtest/gtest.h>
 #include <deque>
 #include <map>
+#include <memory>
+#include <vector>
 
 namespace {
 struct Frame { double timestamp; int camera; };
+struct Input {
+  double timestamp;
+  std::vector<int> sensor_ids;
+  std::shared_ptr<const int> pixels;
+  bool operator<(const Input& other) const { return timestamp < other.timestamp; }
+};
+TEST(CameraBacklog, LatestPreservesOtherCameraAndHeldPixels) {
+  auto pixels = std::make_shared<const int>(7);
+  std::deque<Input> q{{1.0, {0}, pixels}, {1.01, {1}, pixels}};
+  const Input incoming{1.03, {0}, std::make_shared<const int>(9)};
+  std::size_t removed = 0;
+  EXPECT_TRUE(ov_msckf::enqueue_latest_camera(q, incoming, removed));
+  EXPECT_EQ(1u, removed);
+  ASSERT_EQ(2u, q.size());
+  EXPECT_EQ(std::vector<int>({1}), q.front().sensor_ids);
+  EXPECT_EQ(7, *pixels);
+}
+TEST(CameraBacklog, LatestReplacesCompletePairsAndKeepsNewerObservation) {
+  std::deque<Input> q{{1.0, {0, 1}, nullptr}};
+  std::size_t removed = 0;
+  EXPECT_TRUE(ov_msckf::enqueue_latest_camera(q, Input{1.1, {0, 1}, nullptr}, removed));
+  EXPECT_EQ(2u, removed);
+  EXPECT_FALSE(ov_msckf::enqueue_latest_camera(q, Input{1.05, {0, 1}, nullptr}, removed));
+  EXPECT_EQ(0u, removed);
+  ASSERT_EQ(1u, q.size());
+  EXPECT_DOUBLE_EQ(1.1, q.front().timestamp);
+}
 void group(std::deque<Frame> &q, double t) {
   for (int c = 0; c < 4; ++c) q.push_back({t, c});
 }

@@ -299,7 +299,16 @@ protected:
   std::atomic<uint64_t> camera_queue_dropped_{0};
   std::atomic<uint64_t> camera_queue_expired_{0};
   std::atomic<uint64_t> camera_queue_peak_{0};
+  std::atomic<uint64_t> camera_pair_rejected_{0};
+  std::atomic<uint64_t> camera_late_images_{0};
+  std::atomic<uint64_t> camera_flow_replaced_{0};
+  bool efficient_camera_flow_ = false;
   std::atomic<uint64_t> camera_update_age_max_ns_{0};
+  // Legacy preserves existing entry points. Processed-image profiles declare
+  // whether each camera updates independently or shares cam0's pair time.
+  std::string camera_input_mode_ = "legacy";
+  double camera_pair_tolerance_s_ = 0.001;
+  int64_t camera_pair_tolerance_ns_ = 1000000;
   // Optional tolerance for treating near-synchronous monocular cameras as one
   // estimator update. Zero preserves the stock one-message-per-update behavior.
   double camera_sync_tolerance_s_ = 0.0;
