@@ -115,6 +115,24 @@ struct InertialInitializerOptions {
   /// Initial IMU accelerometer bias values for dynamic initialization (will be optimized)
   Eigen::Vector3d init_dyn_bias_a = Eigen::Vector3d::Zero();
 
+  /// Prior sigma for gyroscope bias in dynamic initialization MLE (rad/s)
+  double init_dyn_prior_bg_sigma = 0.05;
+
+  /// Prior sigma for accelerometer bias in dynamic initialization MLE (m/s^2)
+  double init_dyn_prior_ba_sigma = 0.10;
+
+  /// Minimum sample standard deviation of specific-force measurements across the window (m/s^2; <= 0 disables)
+  double init_dyn_min_accel_std = 0.0;
+
+  /// Maximum accepted initial velocity magnitude after dynamic MLE (m/s; <= 0 disables)
+  double init_dyn_max_vel = 0.0;
+
+  /// Maximum accepted gyro bias correction from init_dyn_bias_g (rad/s; <= 0 disables)
+  double init_dyn_max_bg_delta = 0.0;
+
+  /// Maximum accepted accel bias correction from init_dyn_bias_a (m/s^2; <= 0 disables)
+  double init_dyn_max_ba_delta = 0.0;
+
   /**
    * @brief This function will load print out all initializer settings loaded.
    * This allows for visual checking that everything was loaded properly from ROS/CMD parsers.
@@ -146,6 +164,12 @@ struct InertialInitializerOptions {
       parser->parse_config("init_dyn_bias_a", bias_a);
       init_dyn_bias_g << bias_g.at(0), bias_g.at(1), bias_g.at(2);
       init_dyn_bias_a << bias_a.at(0), bias_a.at(1), bias_a.at(2);
+      parser->parse_config("init_dyn_prior_bg_sigma", init_dyn_prior_bg_sigma, false);
+      parser->parse_config("init_dyn_prior_ba_sigma", init_dyn_prior_ba_sigma, false);
+      parser->parse_config("init_dyn_min_accel_std", init_dyn_min_accel_std, false);
+      parser->parse_config("init_dyn_max_vel", init_dyn_max_vel, false);
+      parser->parse_config("init_dyn_max_bg_delta", init_dyn_max_bg_delta, false);
+      parser->parse_config("init_dyn_max_ba_delta", init_dyn_max_ba_delta, false);
     }
     PRINT_DEBUG("  - init_window_time: %.2f\n", init_window_time);
     PRINT_DEBUG("  - init_imu_thresh: %.2f\n", init_imu_thresh);

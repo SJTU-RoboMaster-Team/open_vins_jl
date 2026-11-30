@@ -98,7 +98,7 @@ bool DynamicInitializer::initialize(double &timestamp, Eigen::MatrixXd &covarian
   // ======================================================
 
   // Settings
-  const int min_num_meas_to_optimize = (int)params.init_window_time;
+  const int min_num_meas_to_optimize = std::max(std::min(3, params.init_dyn_num_pose), (int)params.init_window_time);
   const int min_valid_features = 8;
 
   // Validation information for features we can use
@@ -178,7 +178,25 @@ bool DynamicInitializer::initialize(double &timestamp, Eigen::MatrixXd &covarian
   double time0_in_imu = oldest_camera_time + params.calib_camimu_dt;
   double time1_in_imu = newest_cam_time + params.calib_camimu_dt;
   std::vector<ov_core::ImuData> readings = InitializerHelper::select_imu_readings(*imu_data, time0_in_imu, time1_in_imu);
-  assert(readings.size() > 2);
+  if (readings.size() <= 2) {
+    PRINT_WARNING(YELLOW "[init-d]: not enough IMU readings in dynamic window (%zu)!\n" RESET, readings.size());
+    return false;
+  }
+  Eigen::Vector3d accel_mean = Eigen::Vector3d::Zero();
+  for (const auto &imu : readings) {
+    accel_mean += imu.am - accelerometer_bias;
+  }
+  accel_mean /= (double)readings.size();
+  double accel_var = 0.0;
+  for (const auto &imu : readings) {
+    accel_var += (imu.am - accelerometer_bias - accel_mean).squaredNorm();
+  }
+  const double accel_std = std::sqrt(accel_var / (double)readings.size());
+  if (params.init_dyn_min_accel_std > 0.0 && accel_std < params.init_dyn_min_accel_std) {
+    PRINT_WARNING(YELLOW "[init-d]: insufficient linear accel excitation (std=%.3f < %.3f m/s^2)\n" RESET,
+                  accel_std, params.init_dyn_min_accel_std);
+    return false;
+  }
   for (size_t k = 0; k < readings.size() - 1; k++) {
     auto imu0 = readings.at(k);
     auto imu1 = readings.at(k + 1);
@@ -697,9 +715,11 @@ bool DynamicInitializer::initialize(double &timestamp, Eigen::MatrixXd &covarian
       }
       Eigen::MatrixXd prior_grad = Eigen::MatrixXd::Zero(10, 1);
       Eigen::MatrixXd prior_Info = Eigen::MatrixXd::Identity(10, 10);
+      const double prior_bg_sigma = std::max(1e-6, params.init_dyn_prior_bg_sigma);
+      const double prior_ba_sigma = std::max(1e-6, params.init_dyn_prior_ba_sigma);
       prior_Info.block(0, 0, 4, 4) *= 1.0 / std::pow(1e-5, 2); // 4dof unobservable yaw and position
-      prior_Info.block(4, 4, 3, 3) *= 1.0 / std::pow(0.05, 2); // bias_g prior
-      prior_Info.block(7, 7, 3, 3) *= 1.0 / std::pow(0.10, 2); // bias_a prior
+      prior_Info.block(4, 4, 3, 3) *= 1.0 / std::pow(prior_bg_sigma, 2); // bias_g prior
+      prior_Info.block(7, 7, 3, 3) *= 1.0 / std::pow(prior_ba_sigma, 2); // bias_a prior
 
       // Construct state type and ceres parameter pointers
       std::vector<std::string> x_types;
@@ -929,10 +949,23 @@ bool DynamicInitializer::initialize(double &timestamp, Eigen::MatrixXd &covarian
 
   // Our most recent state is the IMU state!
   assert(map_states.find(newest_cam_time) != map_states.end());
+  Eigen::VectorXd imu_state = get_pose(newest_cam_time);
+  const double solved_vel = imu_state.block(7, 0, 3, 1).norm();
+  const double solved_bg_delta = (imu_state.block(10, 0, 3, 1) - gyroscope_bias).norm();
+  const double solved_ba_delta = (imu_state.block(13, 0, 3, 1) - accelerometer_bias).norm();
+  if ((params.init_dyn_max_vel > 0.0 && solved_vel > params.init_dyn_max_vel) ||
+      (params.init_dyn_max_bg_delta > 0.0 && solved_bg_delta > params.init_dyn_max_bg_delta) ||
+      (params.init_dyn_max_ba_delta > 0.0 && solved_ba_delta > params.init_dyn_max_ba_delta)) {
+    PRINT_WARNING(YELLOW "[init-d]: rejecting implausible dynamic init solution "
+                  "(|v|=%.2f/%.2f, |dbg|=%.4f/%.4f, |dba|=%.3f/%.3f)\n" RESET,
+                  solved_vel, params.init_dyn_max_vel, solved_bg_delta, params.init_dyn_max_bg_delta,
+                  solved_ba_delta, params.init_dyn_max_ba_delta);
+    free_state_memory();
+    return false;
+  }
   if (_imu == nullptr) {
     _imu = std::make_shared<ov_type::IMU>();
   }
-  Eigen::VectorXd imu_state = get_pose(newest_cam_time);
   _imu->set_value(imu_state);
   _imu->set_fej(imu_state);
 
