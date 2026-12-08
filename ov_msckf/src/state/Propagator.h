@@ -119,7 +119,10 @@ public:
    * @param state Pointer to state
    * @param timestamp Time to propagate to and clone at (CAM clock frame)
    */
-  void propagate_and_clone(std::shared_ptr<State> state, double timestamp);
+  // clone=false is used by the experimental full-predict ZUPT: advance the
+  // complete state/covariance/time-offset bookkeeping, without adding a pose
+  // clone for a frame whose feature geometry will not be processed.
+  void propagate_and_clone(std::shared_ptr<State> state, double timestamp, bool clone = true);
 
   /**
    * @brief Gets what the state and its covariance will be at a given timestamp

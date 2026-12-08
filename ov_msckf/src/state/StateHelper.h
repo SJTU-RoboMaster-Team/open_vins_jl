@@ -24,6 +24,7 @@
 
 #include <Eigen/Eigen>
 #include <memory>
+#include <limits>
 
 namespace ov_type {
 class Type;
@@ -83,10 +84,15 @@ public:
    * @param H_order Variable ordering used in the compressed Jacobian
    * @param H Condensed Jacobian of updating measurement
    * @param res Residual of updating measurement
+   * @param max_position_correction Optional experimental position-increment gate (infinity disables).
+   * @param proposed_position_correction Optional exact proposed IMU position correction norm.
+   * @return False leaves state and covariance untouched; caller must handle observation lifecycle.
    * @param R Updating measurement covariance
    */
-  static void EKFUpdate(std::shared_ptr<State> state, const std::vector<std::shared_ptr<ov_type::Type>> &H_order, const Eigen::MatrixXd &H,
-                        const Eigen::VectorXd &res, const Eigen::MatrixXd &R);
+  static bool EKFUpdate(std::shared_ptr<State> state, const std::vector<std::shared_ptr<ov_type::Type>> &H_order, const Eigen::MatrixXd &H,
+                        const Eigen::VectorXd &res, const Eigen::MatrixXd &R,
+                        double max_position_correction = std::numeric_limits<double>::infinity(),
+                        double *proposed_position_correction = nullptr);
 
   /**
    * @brief This will set the initial covaraince of the specified state elements.

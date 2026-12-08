@@ -60,6 +60,7 @@
 #include <cv_bridge/cv_bridge.h>
 
 #include "utils/ImuPreFilter.h"
+#include "utils/camera_rate_gate.h"
 
 namespace ov_core {
 class YamlParser;
@@ -305,9 +306,9 @@ protected:
   double camera_sync_tolerance_s_ = 0.0;
   size_t camera_sync_bundle_count_ = 0;
 
-  // Last camera message timestamps we have received (mapped by cam id)
-  std::map<int, double> camera_last_timestamp;
-  std::mutex camera_last_timestamp_mtx;
+  // Independent sensor-time rate budget for each mono camera/stereo pair.
+  std::map<int, CameraRateGate> camera_rate_gates_;
+  std::mutex camera_rate_gates_mtx_;
 
   // Last timestamp we visualized at
   double last_visualization_timestamp = 0;

@@ -76,7 +76,7 @@ void report_imu_selection_diagnostics(const ov_msckf::ImuSelectionDiagnostics &d
 
 } // namespace
 
-void Propagator::propagate_and_clone(std::shared_ptr<State> state, double timestamp) {
+void Propagator::propagate_and_clone(std::shared_ptr<State> state, double timestamp, bool clone) {
 
   // If the difference between the current update time and state is zero
   // We should crash, as this means we would have two clones at the same time!!!!
@@ -203,7 +203,7 @@ void Propagator::propagate_and_clone(std::shared_ptr<State> state, double timest
   last_prop_time_offset = t_off_new;
 
   // Now perform stochastic cloning
-  StateHelper::augment_clone(state, last_w);
+  if (clone) StateHelper::augment_clone(state, last_w);
 }
 
 bool Propagator::fast_state_propagate(std::shared_ptr<State> state, double timestamp, Eigen::Matrix<double, 13, 1> &state_plus,
@@ -220,7 +220,9 @@ bool Propagator::fast_state_propagate(std::shared_ptr<State> state, double times
 
   // First lets construct an IMU vector of measurements we need
   double time0 = cache_state_time + cache_t_off;
-  double time1 = timestamp + cache_t_off;
+  // The caller already supplies an IMU-clock target (unlike propagate_and_clone).
+  // Only the freshly cached camera-clock state needs the calibration offset.
+  double time1 = timestamp;
   std::vector<ov_core::ImuData> prop_data;
   {
     std::lock_guard<std::mutex> lck(imu_data_mtx);

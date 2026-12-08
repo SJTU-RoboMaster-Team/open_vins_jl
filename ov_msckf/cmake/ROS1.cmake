@@ -134,6 +134,7 @@ if (catkin_FOUND AND ENABLE_ROS)
     )
 
     if(CATKIN_ENABLE_TESTING)
+
         catkin_add_gtest(test_camera_tracking_lock test/test_camera_tracking_lock.cpp)
         if(TARGET test_camera_tracking_lock)
             target_link_libraries(test_camera_tracking_lock
@@ -143,6 +144,16 @@ if (catkin_FOUND AND ENABLE_ROS)
         catkin_add_gtest(test_camera_backlog test/test_camera_backlog.cpp)
         if(TARGET test_camera_backlog)
             target_link_libraries(test_camera_backlog gtest_main)
+        endif()
+
+        catkin_add_gtest(test_camera_rate_gate test/test_camera_rate_gate.cpp)
+        if(TARGET test_camera_rate_gate)
+            target_link_libraries(test_camera_rate_gate gtest_main)
+        endif()
+
+        catkin_add_gtest(test_feature_selection_policy test/test_feature_selection_policy.cpp)
+        if(TARGET test_feature_selection_policy)
+            target_link_libraries(test_feature_selection_policy ov_core_lib ${thirdparty_libraries} gtest_main)
         endif()
 
         catkin_add_gtest(test_propagator_log_nonblocking test/test_propagator_log_nonblocking.cpp)
@@ -175,6 +186,11 @@ if (catkin_FOUND AND ENABLE_ROS)
         catkin_add_gtest(test_instant_stereo test/test_instant_stereo.cpp)
         if(TARGET test_instant_stereo)
             target_link_libraries(test_instant_stereo ov_msckf_lib ${thirdparty_libraries} gtest_main)
+        endif()
+
+        catkin_add_gtest(test_sparse_correction_guard test/test_sparse_correction_guard.cpp)
+        if(TARGET test_sparse_correction_guard)
+            target_link_libraries(test_sparse_correction_guard ov_msckf_lib ${thirdparty_libraries} gtest_main)
         endif()
 
         catkin_add_gtest(test_updater_range test/test_updater_range.cpp)

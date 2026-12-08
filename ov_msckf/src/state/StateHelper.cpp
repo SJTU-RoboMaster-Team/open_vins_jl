@@ -113,8 +113,9 @@ void StateHelper::EKFPropagation(std::shared_ptr<State> state, const std::vector
   }
 }
 
-void StateHelper::EKFUpdate(std::shared_ptr<State> state, const std::vector<std::shared_ptr<Type>> &H_order, const Eigen::MatrixXd &H,
-                            const Eigen::VectorXd &res, const Eigen::MatrixXd &R) {
+bool StateHelper::EKFUpdate(std::shared_ptr<State> state, const std::vector<std::shared_ptr<Type>> &H_order, const Eigen::MatrixXd &H,
+                            const Eigen::VectorXd &res, const Eigen::MatrixXd &R,
+                            double max_position_correction, double *proposed_position_correction) {
 
   //==========================================================
   //==========================================================
@@ -162,6 +163,13 @@ void StateHelper::EKFUpdate(std::shared_ptr<State> state, const std::vector<std:
   Eigen::MatrixXd K = M_a * Sinv.selfadjointView<Eigen::Upper>();
   // Eigen::MatrixXd K = M_a * S.inverse();
 
+  // Evaluate the exact proposed correction before mutating covariance or state.
+  Eigen::VectorXd dx = K * res;
+  const double position_step = dx.segment<3>(state->_imu->p()->id()).norm();
+  if (proposed_position_correction) *proposed_position_correction = position_step;
+  if (std::isfinite(max_position_correction) &&
+      (!std::isfinite(position_step) || position_step > max_position_correction)) return false;
+
   // Update Covariance
   state->_Cov.triangularView<Eigen::Upper>() -= K * M_a.transpose();
   state->_Cov = state->_Cov.selfadjointView<Eigen::Upper>();
@@ -182,7 +190,6 @@ void StateHelper::EKFUpdate(std::shared_ptr<State> state, const std::vector<std:
   }
 
   // Calculate our delta and update all our active states
-  Eigen::VectorXd dx = K * res;
   for (size_t i = 0; i < state->_variables.size(); i++) {
     state->_variables.at(i)->update(dx.block(state->_variables.at(i)->id(), 0, state->_variables.at(i)->size(), 1));
   }
@@ -194,6 +201,7 @@ void StateHelper::EKFUpdate(std::shared_ptr<State> state, const std::vector<std:
       state->_cam_intrinsics_cameras.at(calib.first)->set_value(calib.second->value());
     }
   }
+  return true;
 }
 
 void StateHelper::set_initial_covariance(std::shared_ptr<State> state, const Eigen::MatrixXd &covariance,

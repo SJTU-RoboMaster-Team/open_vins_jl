@@ -12,9 +12,10 @@ using ov_msckf::evaluate_stationary_evidence;
 
 StationaryEvidence evaluate(double disparity, int feature_count, double max_disparity,
                             double chi2, double chi2_limit, double speed,
-                            double max_speed) {
+                            double max_speed, bool require_speed_gate = true) {
   return evaluate_stationary_evidence(disparity, feature_count, max_disparity,
-                                      chi2, chi2_limit, speed, max_speed);
+                                      chi2, chi2_limit, speed, max_speed,
+                                      require_speed_gate);
 }
 
 TEST(ZuptStationaryEvidence, RejectsPassingImuWhenVisualMotionIsTooLarge) {
@@ -94,6 +95,30 @@ TEST(ZuptStationaryEvidence, RejectsInvalidInertialMeasurementsAndLimits) {
     EXPECT_FALSE(evaluate(0.1, 100, 0.5, 0.0, 1.0, 0.0, value)
                      .inertial_stationary);
   }
+}
+
+TEST(ZuptStationaryEvidence, AcceptsAboveSpeedLimitWhenTheSpeedGateIsDisabled) {
+  // The speed estimate is what the update corrects; when both physical gates
+  // pass it must not veto the update.
+  const StationaryEvidence result =
+      evaluate(0.1, 100, 0.5, 0.5, 1.0, 0.269, 0.05, false);
+  EXPECT_TRUE(result.visual_stationary);
+  EXPECT_TRUE(result.inertial_stationary);
+  EXPECT_TRUE(result.accepted);
+}
+
+TEST(ZuptStationaryEvidence, DisabledSpeedGateStillRequiresVisualAndInertialEvidence) {
+  EXPECT_FALSE(evaluate(1.0, 100, 0.5, 0.5, 1.0, 0.269, 0.05, false).accepted);
+  EXPECT_FALSE(evaluate(0.1, 100, 0.5, 1.1, 1.0, 0.269, 0.05, false).accepted);
+  EXPECT_FALSE(evaluate(0.1, 20, 0.5, 0.5, 1.0, 0.269, 0.05, false).accepted);
+}
+
+TEST(ZuptStationaryEvidence, DisabledSpeedGateStillRejectsCorruptedSpeed) {
+  const double nan = std::numeric_limits<double>::quiet_NaN();
+  const double infinity = std::numeric_limits<double>::infinity();
+  EXPECT_FALSE(evaluate(0.1, 100, 0.5, 0.5, 1.0, nan, 0.05, false).accepted);
+  EXPECT_FALSE(evaluate(0.1, 100, 0.5, 0.5, 1.0, infinity, 0.05, false).accepted);
+  EXPECT_FALSE(evaluate(0.1, 100, 0.5, 0.5, 1.0, -0.1, 0.05, false).accepted);
 }
 
 }  // namespace

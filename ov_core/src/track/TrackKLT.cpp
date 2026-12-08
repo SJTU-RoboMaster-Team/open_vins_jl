@@ -20,16 +20,162 @@
  */
 
 #include "TrackKLT.h"
+#include <cstdlib>
+#include <fstream>
+#include <iomanip>
+#include <unordered_set>
+
+namespace {
+// Optional offline-only audit. No output file or per-feature work unless enabled.
+void audit_monocular_tracks(double stamp, size_t camera, const std::vector<cv::KeyPoint> &points,
+                            const std::vector<size_t> &ids, size_t detected, size_t input) {
+  static const char *path = std::getenv("OV_KLT_AUDIT_PATH");
+  if (path == nullptr || path[0] == '\0')
+    return;
+  static std::mutex mutex;
+  std::lock_guard<std::mutex> lock(mutex);
+  static std::ofstream file(path);
+  if (!file)
+    return;
+  file << std::setprecision(17);
+  file << "frame," << stamp << ',' << camera << ',' << points.size() << ',' << detected << ',' << input << '\n';
+  for (size_t i = 0; i < points.size(); ++i)
+    file << "observation," << stamp << ',' << camera << ',' << ids.at(i) << ',' << points[i].pt.x << ',' << points[i].pt.y << '\n';
+}
+}
+
 
 #include "Grider_FAST.h"
 #include "Grider_GRID.h"
 #include "cam/CamBase.h"
+#include "cam/CamRadtan.h"
 #include "feat/Feature.h"
 #include "feat/FeatureDatabase.h"
 #include "utils/opencv_lambda_body.h"
 #include "utils/print.h"
 
 using namespace ov_core;
+
+void TrackKLT::set_stereo_match_filter(const StereoMatchFilterOptions &options) {
+  options.validate();
+  if (options.checks_enabled()) {
+    if (!use_stereo || camera_calib.count(options.rectified_left_camera) == 0 ||
+        camera_calib.count(options.rectified_right_camera) == 0)
+      throw std::invalid_argument("stereo filter pair absent or stereo tracking disabled");
+    if (options.rectified_epipolar || options.rectified_disparity) {
+      const auto left = camera_calib.at(options.rectified_left_camera);
+      const auto right = camera_calib.at(options.rectified_right_camera);
+      if (dynamic_cast<CamRadtan *>(left.get()) == nullptr || dynamic_cast<CamRadtan *>(right.get()) == nullptr)
+        throw std::invalid_argument("rectified stereo checks require undistorted pinhole/radtan inputs");
+      const auto a = left->get_value(), b = right->get_value();
+      if (a.rows() != 8 || a.cols() != 1 || b.rows() != 8 || b.cols() != 1 || !a.allFinite() || !b.allFinite() ||
+          a(0,0) <= 0 || a(1,0) <= 0 || b(0,0) <= 0 || b(1,0) <= 0 ||
+          a.block(4,0,4,1).cwiseAbs().maxCoeff() > 1e-10 || b.block(4,0,4,1).cwiseAbs().maxCoeff() > 1e-10 ||
+          (a.block(0,0,4,1) - b.block(0,0,4,1)).cwiseAbs().maxCoeff() > 1e-6)
+        throw std::invalid_argument("rectified pixel checks require zero distortion and equal intrinsics");
+    }
+  }
+  stereo_match_filter_ = options;
+}
+
+std::vector<uchar> TrackKLT::screen_stereo_associations(const std::vector<cv::Mat> &left_pyramid,
+    const std::vector<cv::Mat> &right_pyramid, const std::vector<cv::Point2f> &left,
+    const std::vector<cv::Point2f> &right, const std::vector<uchar> &forward_status, bool existing_endpoints) {
+  if (left.size() != right.size() || left.size() != forward_status.size() || left_pyramid.empty() || right_pyramid.empty())
+    throw std::invalid_argument("invalid stereo association vectors/pyramids");
+  if (!stereo_match_filter_.checks_enabled())
+    return forward_status;
+  const int lw = left_pyramid[0].cols, lh = left_pyramid[0].rows;
+  const int rw = right_pyramid[0].cols, rh = right_pyramid[0].rows;
+  std::vector<std::size_t> indices;
+  std::vector<cv::Point2f> a, b;
+  for (std::size_t i = 0; i < left.size(); ++i) {
+    if (forward_status[i] && stereo_pixel_in_bounds({left[i].x, left[i].y}, lw, lh) &&
+        stereo_pixel_in_bounds({right[i].x, right[i].y}, rw, rh)) {
+      indices.push_back(i); a.push_back(left[i]); b.push_back(right[i]);
+    }
+  }
+  std::vector<cv::Point2f> back = left;
+  std::vector<uchar> reverse_ok(left.size(), 0), consistent_forward = forward_status;
+  if (stereo_match_filter_.seed_forward_backward && !a.empty()) {
+    const cv::TermCriteria term(cv::TermCriteria::COUNT | cv::TermCriteria::EPS, 30, 0.01);
+    if (existing_endpoints) {
+      // Revalidation must agree with the independently tracked right endpoint;
+      // a loop that converges to a different right point is not sufficient.
+      auto projected = b;
+      std::vector<uchar> projected_ok; std::vector<float> error;
+      cv::calcOpticalFlowPyrLK(left_pyramid, right_pyramid, a, projected, projected_ok, error,
+                              win_size, pyr_levels, term, cv::OPTFLOW_USE_INITIAL_FLOW);
+      for (std::size_t n = 0; n < indices.size(); ++n)
+        consistent_forward[indices[n]] = projected_ok[n] && stereo_pixel_within(
+            {projected[n].x, projected[n].y}, {b[n].x, b[n].y}, stereo_match_filter_.forward_backward_max_error_px);
+    }
+    auto projected_back = a;
+    std::vector<uchar> back_ok; std::vector<float> error;
+    cv::calcOpticalFlowPyrLK(right_pyramid, left_pyramid, b, projected_back, back_ok, error,
+                            win_size, pyr_levels, term, cv::OPTFLOW_USE_INITIAL_FLOW);
+    for (std::size_t n = 0; n < indices.size(); ++n) {
+      back[indices[n]] = projected_back[n]; reverse_ok[indices[n]] = back_ok[n];
+    }
+  }
+  std::vector<uchar> accepted(left.size(), 0);
+  for (std::size_t i = 0; i < left.size(); ++i) {
+    const auto reason = evaluate_stereo_match(stereo_match_filter_, {left[i].x,left[i].y}, {right[i].x,right[i].y},
+        {back[i].x,back[i].y}, consistent_forward[i], reverse_ok[i], lw, lh, rw, rh);
+    accepted[i] = reason == StereoMatchRejection::Accept;
+    if (existing_endpoints) { ++stereo_frame_audit_.current_candidates; stereo_frame_audit_.current_accepted += accepted[i]; }
+    else { ++stereo_frame_audit_.seed_candidates; stereo_frame_audit_.seed_accepted += accepted[i]; }
+    switch (reason) {
+    case StereoMatchRejection::InvalidPoint: case StereoMatchRejection::ForwardTrack: ++stereo_frame_audit_.invalid; break;
+    case StereoMatchRejection::BackwardTrack: case StereoMatchRejection::ForwardBackward: ++stereo_frame_audit_.forward_backward; break;
+    case StereoMatchRejection::Epipolar: ++stereo_frame_audit_.epipolar; break;
+    case StereoMatchRejection::Disparity: ++stereo_frame_audit_.disparity; break;
+    default: break;
+    }
+  }
+  return accepted;
+}
+
+void TrackKLT::revalidate_current_stereo_pairs(const std::vector<cv::Mat> &imgpyr_left,
+    const std::vector<cv::Mat> &imgpyr_right, const std::vector<cv::KeyPoint> &pts_left_new,
+    const std::vector<cv::KeyPoint> &pts_right_new, const std::vector<std::size_t> &ids_left_old,
+    std::vector<std::size_t> &ids_right_old, const std::vector<uchar> &mask_ll, const std::vector<uchar> &mask_rr) {
+  if (!stereo_match_filter_.revalidate_existing) return;
+  if (pts_left_new.size() != ids_left_old.size() || pts_right_new.size() != ids_right_old.size())
+    throw std::invalid_argument("stereo revalidation point/ID mismatch");
+  std::vector<cv::Point2f> left, right;
+  std::vector<uchar> valid;
+  std::vector<std::size_t> right_indices;
+  std::unordered_map<std::size_t,std::size_t> right_lookup;
+  for (std::size_t i = 0; i < ids_right_old.size(); ++i) right_lookup.emplace(ids_right_old[i],i);
+  for (std::size_t i = 0; i < ids_left_old.size(); ++i) {
+    const auto found = right_lookup.find(ids_left_old[i]);
+    if (found == right_lookup.end() || i >= mask_ll.size() || found->second >= mask_rr.size() ||
+        !mask_ll[i] || !mask_rr[found->second]) continue;
+    left.push_back(pts_left_new[i].pt); right.push_back(pts_right_new[found->second].pt);
+    valid.push_back(1); right_indices.push_back(found->second);
+  }
+  const auto accepted = screen_stereo_associations(imgpyr_left, imgpyr_right, left, right, valid, true);
+  for (std::size_t i = 0; i < accepted.size(); ++i) {
+    if (!accepted[i]) {
+      // Preserve the monocular observations without claiming the rejected
+      // pair is one landmark. Existing database history is never rewritten.
+      ids_right_old[right_indices[i]] = ++currid;
+      ++stereo_frame_audit_.split_right_ids;
+    }
+  }
+}
+
+void TrackKLT::audit_stereo_filter(double stamp) {
+  static const char *path = std::getenv("OV_STEREO_AUDIT_PATH");
+  if (path == nullptr || path[0] == '\0') return;
+  static std::mutex mutex; std::lock_guard<std::mutex> lock(mutex);
+  static std::ofstream file(path); if (!file) return;
+  const auto &s = stereo_frame_audit_;
+  file << std::setprecision(17) << stamp << ',' << s.seed_candidates << ',' << s.seed_accepted << ','
+       << s.current_candidates << ',' << s.current_accepted << ',' << s.split_right_ids << ',' << s.invalid << ','
+       << s.forward_backward << ',' << s.epipolar << ',' << s.disparity << '\n';
+}
 
 void TrackKLT::feed_new_camera(const CameraData &message) {
 
@@ -112,6 +258,7 @@ void TrackKLT::feed_monocular(const CameraData &message, size_t msg_id) {
     std::vector<cv::KeyPoint> good_left;
     std::vector<size_t> good_ids_left;
     perform_detection_monocular(imgpyr, mask, good_left, good_ids_left);
+    audit_monocular_tracks(message.timestamp, cam_id, good_left, good_ids_left, good_ids_left.size(), 0);
     // Save the current image and pyramid
     std::lock_guard<std::mutex> lckv(mtx_last_vars);
     img_last[cam_id] = img;
@@ -127,7 +274,15 @@ void TrackKLT::feed_monocular(const CameraData &message, size_t msg_id) {
   int pts_before_detect = (int)pts_last[cam_id].size();
   auto pts_left_old = pts_last[cam_id];
   auto ids_left_old = ids_last[cam_id];
+  size_t audit_detected_count = 0;
+  std::unordered_set<size_t> audit_previous_ids;
+  if (std::getenv("OV_KLT_AUDIT_PATH") != nullptr)
+    audit_previous_ids.insert(ids_left_old.begin(), ids_left_old.end());
   perform_detection_monocular(img_pyramid_last[cam_id], img_mask_last[cam_id], pts_left_old, ids_left_old);
+  if (std::getenv("OV_KLT_AUDIT_PATH") != nullptr) {
+    for (const auto id : ids_left_old)
+      audit_detected_count += audit_previous_ids.count(id) == 0;
+  }
   rT3 = boost::posix_time::microsec_clock::local_time();
 
   // Our return success masks, and predicted new features
@@ -187,6 +342,11 @@ void TrackKLT::feed_monocular(const CameraData &message, size_t msg_id) {
     pts_last[cam_id] = good_left;
     ids_last[cam_id] = good_ids_left;
   }
+  if (std::getenv("OV_KLT_AUDIT_PATH") != nullptr) {
+    // Newly allocated IDs exceed the IDs present before detection. Count the set
+    // difference captured before the previous-frame tracks are replaced below.
+    audit_monocular_tracks(message.timestamp, cam_id, good_left, good_ids_left, audit_detected_count, ids_left_old.size());
+  }
   rT5 = boost::posix_time::microsec_clock::local_time();
 
   // Timing information
@@ -206,6 +366,11 @@ void TrackKLT::feed_stereo(const CameraData &message, size_t msg_id_left, size_t
   size_t cam_id_right = message.sensor_ids.at(msg_id_right);
   std::lock_guard<std::mutex> lck1(mtx_feeds.at(cam_id_left));
   std::lock_guard<std::mutex> lck2(mtx_feeds.at(cam_id_right));
+
+  if (stereo_match_filter_.checks_enabled() &&
+      (cam_id_left != stereo_match_filter_.rectified_left_camera || cam_id_right != stereo_match_filter_.rectified_right_camera))
+    throw std::invalid_argument("stereo filter applied to a different camera pair");
+  stereo_frame_audit_ = StereoFrameAudit{};
 
   // Get our image objects for this image
   cv::Mat img_left = img_curr.at(cam_id_left);
@@ -236,6 +401,9 @@ void TrackKLT::feed_stereo(const CameraData &message, size_t msg_id_left, size_t
     pts_last[cam_id_right] = good_right;
     ids_last[cam_id_left] = good_ids_left;
     ids_last[cam_id_right] = good_ids_right;
+    audit_stereo_filter(message.timestamp);
+    audit_monocular_tracks(message.timestamp, cam_id_left, good_left, good_ids_left, good_left.size(), 0);
+    audit_monocular_tracks(message.timestamp, cam_id_right, good_right, good_ids_right, good_right.size(), 0);
     return;
   }
 
@@ -276,6 +444,8 @@ void TrackKLT::feed_stereo(const CameraData &message, size_t msg_id_left, size_t
   // TODO: maybe we should collect all tracks that are in both frames and make they pass this?
   // std::vector<uchar> mask_lr;
   // perform_matching(imgpyr_left, imgpyr_right, pts_left_new, pts_right_new, cam_id_left, cam_id_right, mask_lr);
+  revalidate_current_stereo_pairs(imgpyr_left, imgpyr_right, pts_left_new, pts_right_new,
+                                  ids_left_old, ids_right_old, mask_ll, mask_rr);
   rT5 = boost::posix_time::microsec_clock::local_time();
 
   //===================================================================================
@@ -304,6 +474,8 @@ void TrackKLT::feed_stereo(const CameraData &message, size_t msg_id_left, size_t
 
   // Loop through all left points
   for (size_t i = 0; i < pts_left_new.size(); i++) {
+    if (stereo_match_filter_.checks_enabled() &&
+        !stereo_pixel_in_bounds({pts_left_new[i].pt.x,pts_left_new[i].pt.y},img_left.cols,img_left.rows)) continue;
     // Ensure we do not have any bad KLT tracks (i.e., points are negative)
     if (pts_left_new.at(i).pt.x < 0 || pts_left_new.at(i).pt.y < 0 || (int)pts_left_new.at(i).pt.x > img_left.cols ||
         (int)pts_left_new.at(i).pt.y > img_left.rows)
@@ -339,6 +511,8 @@ void TrackKLT::feed_stereo(const CameraData &message, size_t msg_id_left, size_t
 
   // Loop through all right points
   for (size_t i = 0; i < pts_right_new.size(); i++) {
+    if (stereo_match_filter_.checks_enabled() &&
+        !stereo_pixel_in_bounds({pts_right_new[i].pt.x,pts_right_new[i].pt.y},img_right.cols,img_right.rows)) continue;
     // Ensure we do not have any bad KLT tracks (i.e., points are negative)
     if (pts_right_new.at(i).pt.x < 0 || pts_right_new.at(i).pt.y < 0 || (int)pts_right_new.at(i).pt.x >= img_right.cols ||
         (int)pts_right_new.at(i).pt.y >= img_right.rows)
@@ -380,6 +554,10 @@ void TrackKLT::feed_stereo(const CameraData &message, size_t msg_id_left, size_t
     ids_last[cam_id_right] = good_ids_right;
   }
   rT6 = boost::posix_time::microsec_clock::local_time();
+
+  audit_stereo_filter(message.timestamp);
+  audit_monocular_tracks(message.timestamp, cam_id_left, good_left, good_ids_left, 0, pts_left_old.size());
+  audit_monocular_tracks(message.timestamp, cam_id_right, good_right, good_ids_right, 0, pts_right_old.size());
 
   //  // Timing information
   PRINT_ALL("[TIME-KLT]: %.4f seconds for pyramid\n", (rT2 - rT1).total_microseconds() * 1e-6);
@@ -678,8 +856,20 @@ void TrackKLT::perform_detection_stereo(const std::vector<cv::Mat> &img0pyr, con
       cv::calcOpticalFlowPyrLK(img0pyr, img1pyr, pts0_new, pts1_new, mask, error, win_size, pyr_levels, term_crit,
                                cv::OPTFLOW_USE_INITIAL_FLOW);
 
+      if (stereo_match_filter_.checks_enabled())
+        mask = screen_stereo_associations(img0pyr, img1pyr, pts0_new, pts1_new, mask, false);
+
       // Loop through and record only ones that are valid
       for (size_t i = 0; i < pts0_new.size(); i++) {
+
+        if (stereo_match_filter_.checks_enabled() &&
+            (!stereo_pixel_in_bounds({pts0_new[i].x,pts0_new[i].y},img0pyr[0].cols,img0pyr[0].rows) ||
+             !stereo_pixel_in_bounds({pts1_new[i].x,pts1_new[i].y},img1pyr[0].cols,img1pyr[0].rows))) {
+          if (stereo_pixel_in_bounds({pts0_new[i].x,pts0_new[i].y},img0pyr[0].cols,img0pyr[0].rows)) {
+            pts0.push_back(kpts0_new[i]); ids0.push_back(++currid);
+          }
+          continue;
+        }
 
         // Check to see if the feature is out of bounds (oob) in either image
         bool oob_left = ((int)pts0_new.at(i).x < 0 || (int)pts0_new.at(i).x >= img0pyr.at(0).cols || (int)pts0_new.at(i).y < 0 ||

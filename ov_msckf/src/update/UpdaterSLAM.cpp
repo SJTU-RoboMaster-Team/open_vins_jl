@@ -131,12 +131,15 @@ void UpdaterSLAM::delayed_init(std::shared_ptr<State> state, std::vector<std::sh
 
     // Gauss-newton refine the feature
     bool success_refine = true;
-    if (initializer_feat->config().refine_features) {
+    if (success_tri && initializer_feat->config().refine_features) {
       success_refine = initializer_feat->single_gaussnewton(*it1, clones_cam);
     }
 
     // Remove the feature if not a success
     if (!success_tri || !success_refine) {
+      PRINT_DEBUG("[GEOMETRY-REJECT]: update_stamp=%.9f feature_id=%zu anchor_stamp=%.9f triangulation_ok=%d refinement_attempted=%d refinement_ok=%d\n",
+                  state->_timestamp, (*it1)->featid, (*it1)->anchor_clone_timestamp, success_tri,
+                  success_tri && initializer_feat->config().refine_features, success_refine);
       (*it1)->to_delete = true;
       it1 = feature_vec.erase(it1);
       continue;

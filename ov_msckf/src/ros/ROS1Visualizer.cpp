@@ -589,6 +589,20 @@ void ROS1Visualizer::setup_subscribers(std::shared_ptr<ov_core::YamlParser> pars
     auto image_sub1 = std::make_shared<message_filters::Subscriber<sensor_msgs::Image>>(
         *_nh, cam_topic1, camera_subscriber_queue_size_, ros::TransportHints().tcpNoDelay());
     auto sync = std::make_shared<message_filters::Synchronizer<sync_pol>>(sync_pol(10), *image_sub0, *image_sub1);
+    // Opt-in low-latency pairing for hardware-synchronised raw timestamps.
+    // This is a SOURCE cadence guarantee, not a timeout or stamp correction.
+    double stereo_min_interval_s = 0.0, stereo_max_skew_s = 0.0;
+    _nh->param<double>("stereo_min_interval_s", stereo_min_interval_s, 0.0);
+    _nh->param<double>("stereo_max_skew_s", stereo_max_skew_s, 0.0);
+    if (stereo_min_interval_s != 0.0 || stereo_max_skew_s != 0.0) {
+      if (!std::isfinite(stereo_min_interval_s) || !std::isfinite(stereo_max_skew_s) ||
+          stereo_max_skew_s <= 0.0 || stereo_min_interval_s < 2.0 * stereo_max_skew_s)
+        throw std::invalid_argument("stereo sync requires finite positive skew and min interval >= 2 * skew");
+      sync->setInterMessageLowerBound(ros::Duration(stereo_min_interval_s));
+      sync->setMaxIntervalDuration(ros::Duration(stereo_max_skew_s));
+      PRINT_INFO("bounded stereo sync: minimum source interval %.6fs, maximum pair skew %.6fs\n",
+                 stereo_min_interval_s, stereo_max_skew_s);
+    }
     sync->registerCallback(boost::bind(&ROS1Visualizer::callback_stereo, this, _1, _2, 0, 1));
     // Append to our vector of subscribers
     sync_cam.push_back(sync);
@@ -1199,12 +1213,10 @@ void ROS1Visualizer::callback_monocular(const sensor_msgs::ImageConstPtr &msg0, 
 
   // Check if we should drop this image
   double timestamp = msg0->header.stamp.toSec();
-  double time_delta = camera_min_interval_s_;
   {
-    std::lock_guard<std::mutex> timestamp_lock(camera_last_timestamp_mtx);
-    if (camera_last_timestamp.find(cam_id0) != camera_last_timestamp.end() && timestamp < camera_last_timestamp.at(cam_id0) + time_delta)
+    std::lock_guard<std::mutex> timestamp_lock(camera_rate_gates_mtx_);
+    if (!camera_rate_gates_[cam_id0].accept(timestamp, camera_min_interval_s_))
       return;
-    camera_last_timestamp[cam_id0] = timestamp;
   }
   CameraInput message;
   message.timestamp = timestamp;
@@ -1220,13 +1232,11 @@ void ROS1Visualizer::callback_stereo(const sensor_msgs::ImageConstPtr &msg0, con
 
   // Check if we should drop this image
   double timestamp = msg0->header.stamp.toSec();
-  double time_delta = camera_min_interval_s_;
   {
-    std::lock_guard<std::mutex> timestamp_lock(camera_last_timestamp_mtx);
-    if (camera_last_timestamp.find(cam_id0) != camera_last_timestamp.end() && timestamp < camera_last_timestamp.at(cam_id0) + time_delta) {
+    std::lock_guard<std::mutex> timestamp_lock(camera_rate_gates_mtx_);
+    if (!camera_rate_gates_[cam_id0].accept(timestamp, camera_min_interval_s_)) {
       return;
     }
-    camera_last_timestamp[cam_id0] = timestamp;
   }
 
   CameraInput message;

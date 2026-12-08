@@ -65,10 +65,15 @@ public:
    * @param zupt_noise_multiplier Multiplier of our IMU noise matrix (default should be 1.0)
    * @param zupt_max_disparity Max disparity we should consider to do a update with
    * @param require_visual_stationary Require visual and inertial stationary evidence together (opt-in)
+   * @param velocity_sigma Zero-velocity observation standard deviation in m/s (0 disables; requires BOTH gate)
+   * @param require_speed_gate Treat the current speed estimate as a hard stationary gate. Disable only with a
+   *                           positive velocity_sigma so an accepted update actually removes that speed.
    */
   UpdaterZeroVelocity(UpdaterOptions &options, NoiseManager &noises, std::shared_ptr<ov_core::FeatureDatabase> db,
                       std::shared_ptr<Propagator> prop, double gravity_mag, double zupt_max_velocity, double zupt_noise_multiplier,
-                      double zupt_max_disparity, bool require_visual_stationary = false);
+                      double zupt_max_disparity, bool require_visual_stationary = false, double velocity_sigma = 0.0,
+                      bool require_speed_gate = true, bool full_state_propagation = false,
+                      bool stationary_orientation = false, double stationary_orientation_sigma_rad = 0.005);
 
   /**
    * @brief Feed function for inertial data
@@ -116,6 +121,8 @@ public:
   bool try_update(std::shared_ptr<State> state, double timestamp);
 
 protected:
+  void reset_stationary_anchor(std::shared_ptr<State> state);
+
   /// Options used during update (chi2 multiplier)
   UpdaterOptions _options;
 
@@ -142,6 +149,22 @@ protected:
 
   /// Conservative opt-in policy; otherwise retain the existing visual override.
   bool _require_visual_stationary = false;
+
+  /// Zero disables the optional, BOTH-gated velocity pseudo-measurement.
+  double _velocity_sigma = 0.0;
+
+  /// Whether the current speed estimate is itself used as a stationary gate.
+  bool _require_speed_gate = true;
+
+  /// Predict the complete inertial state/covariance then apply only zero velocity.
+  /// IMU samples are not reused as independent gravity/bias measurements.
+  bool _full_state_propagation = false;
+  /// Finite relative rotation observation against a STOCHASTIC stationary clone.
+  /// No absolute heading is imposed; both pose uncertainties remain in the EKF.
+  bool _stationary_orientation = false;
+  double _stationary_orientation_sigma_rad = 0.005;
+  double _stationary_anchor_stamp = -1.0;
+  bool _stationary_anchor_owned = false;
 
   /// Chi squared 95th percentile table (lookup would be size of residual)
   std::map<int, double> chi_squared_table;

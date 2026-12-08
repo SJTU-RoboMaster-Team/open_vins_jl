@@ -102,6 +102,7 @@ bool FeatureInitializer::single_triangulation(std::shared_ptr<Feature> feat,
   // Then set the flag for bad (i.e. set z-axis to nan)
   if (std::abs(condA) > _options.max_cond_number || p_f(2, 0) < _options.min_dist || p_f(2, 0) > _options.max_dist ||
       std::isnan(p_f.norm())) {
+    PRINT_DEBUG("[TRI-FAIL]: stamp=%.9f cond=%.6g depth=%.6g norm=%.6g\n", feat->anchor_clone_timestamp, condA, p_f(2, 0), p_f.norm());
     return false;
   }
 

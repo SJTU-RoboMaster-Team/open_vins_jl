@@ -287,3 +287,45 @@ TEST(PropagatorDiagnostics, SlowStdoutDoesNotHoldImuBufferLock) {
       << " us while the propagation diagnostic was blocked on stdout";
 }
 
+TEST(PropagatorFastTimestamp, ImuClockTargetSurvivesCacheInvalidation) {
+  // The EKF state uses camera time; fast odometry is requested in IMU time.
+  // Cover both signs, a warm cache, and a fresh camera update/time offset.
+  for (double offset : {-0.02, 0.02}) {
+    SCOPED_TRACE(offset);
+    StateOptions options;
+    auto state = std::make_shared<State>(options);
+    state->_timestamp = 10.0;
+    Eigen::Matrix<double, 16, 1> initial = state->_imu->value();
+    initial(7) = 1.0;
+    state->_imu->set_value(initial);
+    state->_calib_dt_CAMtoIMU->set_value(Eigen::VectorXd::Constant(1, offset));
+    NoiseManager noises;
+    Propagator propagator(noises, 9.81);
+    for (int index = 0; index <= 100; ++index) {
+      propagator.feed_imu(sample(9.9 + 0.01 * index,
+                                0.0, 0.0, 0.0, 0.0, 0.0, 9.81));
+    }
+    Eigen::Matrix<double, 13, 1> predicted;
+    Eigen::Matrix<double, 12, 12> covariance;
+    for (double target_imu : {10.1, 10.2}) {
+      ASSERT_TRUE(propagator.fast_state_propagate(state, target_imu, predicted, covariance));
+      EXPECT_NEAR(predicted(4), target_imu - (10.0 + offset), 1e-10);
+      EXPECT_NEAR(predicted(7), 1.0, 1e-10);
+      EXPECT_TRUE(covariance.allFinite());
+    }
+    // Fast propagation must not alter the camera-time EKF state.
+    EXPECT_DOUBLE_EQ(state->_timestamp, 10.0);
+    EXPECT_DOUBLE_EQ(state->_imu->pos()(0), 0.0);
+
+    // Emulate a camera correction that changes both the state and time offset.
+    state->_timestamp = 10.3;
+    initial(4) = 2.0;
+    state->_imu->set_value(initial);
+    state->_calib_dt_CAMtoIMU->set_value(Eigen::VectorXd::Constant(1, -offset));
+    propagator.invalidate_cache();
+    ASSERT_TRUE(propagator.fast_state_propagate(state, 10.4, predicted, covariance));
+    EXPECT_NEAR(predicted(4), 2.0 + 10.4 - (10.3 - offset), 1e-10);
+    ASSERT_TRUE(propagator.fast_state_propagate(state, 10.5, predicted, covariance));
+    EXPECT_NEAR(predicted(4), 2.0 + 10.5 - (10.3 - offset), 1e-10);
+  }
+}

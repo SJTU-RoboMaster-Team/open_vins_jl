@@ -36,6 +36,7 @@
 #include <boost/date_time/posix_time/posix_time.hpp>
 #include <boost/math/distributions/chi_squared.hpp>
 #include <stdexcept>
+#include <utility>
 
 using namespace ov_core;
 using namespace ov_type;
@@ -44,19 +45,39 @@ using namespace ov_msckf;
 UpdaterZeroVelocity::UpdaterZeroVelocity(UpdaterOptions &options, NoiseManager &noises, std::shared_ptr<ov_core::FeatureDatabase> db,
                                          std::shared_ptr<Propagator> prop, double gravity_mag, double zupt_max_velocity,
                                          double zupt_noise_multiplier, double zupt_max_disparity,
-                                         bool require_visual_stationary)
+                                         bool require_visual_stationary, double velocity_sigma, bool require_speed_gate, bool full_state_propagation,
+                                         bool stationary_orientation, double stationary_orientation_sigma_rad)
     : _options(options), _noises(noises), _db(db), _prop(prop), _zupt_max_velocity(zupt_max_velocity),
       _zupt_noise_multiplier(zupt_noise_multiplier), _zupt_max_disparity(zupt_max_disparity),
-      _require_visual_stationary(require_visual_stationary) {
+      _require_visual_stationary(require_visual_stationary), _velocity_sigma(velocity_sigma),
+      _require_speed_gate(require_speed_gate), _full_state_propagation(full_state_propagation),
+      _stationary_orientation(stationary_orientation),
+      _stationary_orientation_sigma_rad(stationary_orientation_sigma_rad) {
+  if (_stationary_orientation && (!_full_state_propagation ||
+      !std::isfinite(_stationary_orientation_sigma_rad) || _stationary_orientation_sigma_rad <= 0.0 ||
+      !std::isfinite(_stationary_orientation_sigma_rad * _stationary_orientation_sigma_rad) ||
+      _stationary_orientation_sigma_rad * _stationary_orientation_sigma_rad <= 0.0))
+    throw std::invalid_argument("stationary orientation requires full prediction and positive finite radians sigma");
+
+  if (_full_state_propagation && (!_require_visual_stationary || _velocity_sigma <= 0.0))
+    throw std::invalid_argument("full-state ZUPT requires BOTH stationary gates and a positive velocity sigma");
 
   if (_require_visual_stationary &&
       (!std::isfinite(_zupt_max_disparity) || _zupt_max_disparity <= 0.0 ||
        !std::isfinite(_zupt_max_velocity) || _zupt_max_velocity <= 0.0)) {
     throw std::invalid_argument("visual-stationary ZUPT requires positive finite disparity and velocity limits");
   }
-  PRINT_INFO("[ZUPT]: policy=%s max_disparity_px=%.6f min_visual_matches=21 max_velocity_mps=%.6f\n",
+  if (!std::isfinite(_velocity_sigma) || _velocity_sigma < 0.0 ||
+      (_velocity_sigma > 0.0 && (!_require_visual_stationary ||
+       !std::isfinite(_velocity_sigma * _velocity_sigma) || _velocity_sigma * _velocity_sigma <= 0.0))) {
+    throw std::invalid_argument("ZUPT velocity sigma must be zero (disabled), or have positive finite variance and require BOTH stationary gates");
+  }
+  if (!_require_speed_gate && _velocity_sigma <= 0.0) {
+    throw std::invalid_argument("ZUPT without the speed gate needs a positive velocity sigma, otherwise acceptance cannot remove the estimated speed");
+  }
+  PRINT_INFO("[ZUPT]: policy=%s max_disparity_px=%.6f min_visual_matches=21 max_velocity_mps=%.6f velocity_sigma_mps=%.6f speed_gate=%d\n",
              _require_visual_stationary ? "visual_and_inertial" : "legacy_visual_override_or_inertial",
-             _zupt_max_disparity, _zupt_max_velocity);
+             _zupt_max_disparity, _zupt_max_velocity, _velocity_sigma, _require_speed_gate);
 
   // Gravity
   _gravity << 0.0, 0.0, gravity_mag;
@@ -75,10 +96,21 @@ UpdaterZeroVelocity::UpdaterZeroVelocity(UpdaterOptions &options, NoiseManager &
   }
 }
 
+void UpdaterZeroVelocity::reset_stationary_anchor(std::shared_ptr<State> state) {
+  auto found = state->_clones_IMU.find(_stationary_anchor_stamp);
+  if (_stationary_anchor_owned && found != state->_clones_IMU.end()) {
+    StateHelper::marginalize(state, found->second);
+    state->_clones_IMU.erase(found);
+  }
+  _stationary_anchor_stamp = -1.0;
+  _stationary_anchor_owned = false;
+}
+
 bool UpdaterZeroVelocity::try_update(std::shared_ptr<State> state, double timestamp) {
 
   // Return if we don't have any imu data yet
   if (imu_data.empty()) {
+    reset_stationary_anchor(state);
     last_zupt_state_timestamp = 0.0;
     return false;
   }
@@ -114,6 +146,7 @@ bool UpdaterZeroVelocity::try_update(std::shared_ptr<State> state, double timest
 
   // Check that we have at least one measurement to propagate with
   if (imu_recent.size() < 2) {
+    reset_stationary_anchor(state);
     PRINT_WARNING(RED "[ZUPT]: There are no IMU data to check for zero velocity with!!\n" RESET);
     last_zupt_state_timestamp = 0.0;
     return false;
@@ -257,22 +290,54 @@ bool UpdaterZeroVelocity::try_update(std::shared_ptr<State> state, double timest
   // that freezes real image motion. The opt-in policy requires both sensors;
   // missing or invalid visual evidence falls back to the normal VIO update.
   const auto evidence = evaluate_stationary_evidence(disp_avg, num_features, _zupt_max_disparity,
-                                                     chi2, chi2_limit, speed, _zupt_max_velocity);
-  const bool rejected = _require_visual_stationary
+                                                     chi2, chi2_limit, speed, _zupt_max_velocity,
+                                                     _require_speed_gate);
+  bool anchor_stationary = true;
+  if (_stationary_orientation && _stationary_anchor_stamp >= 0.0) {
+    double anchor_disparity = 0.0, anchor_variance = 0.0;
+    int anchor_matches = 0;
+    FeatureHelper::compute_disparity(_db, _stationary_anchor_stamp, timestamp,
+                                     anchor_disparity, anchor_variance, anchor_matches);
+    // Small per-frame motion can accumulate. Require the retained stationary
+    // anchor's tracks to agree as well; missing/expired evidence releases the
+    // constraint instead of freezing a slowly moving camera indefinitely.
+    anchor_stationary = anchor_matches > 20 && std::isfinite(anchor_disparity) &&
+                        anchor_disparity < 3.0 * _zupt_max_disparity;
+    if (!anchor_stationary)
+      PRINT_INFO("[ZUPT-ANCHOR-GATE]: sensor_stamp_s=%.9f anchor_stamp_s=%.9f disparity_px=%.6f matches=%d\n",
+                 timestamp, _stationary_anchor_stamp, anchor_disparity, anchor_matches);
+  }
+  const bool rejected_local = _require_visual_stationary
                             ? !evidence.accepted
-                            : (!disparity_passed && (chi2 > chi2_limit || speed > _zupt_max_velocity));
+                            : (!disparity_passed &&
+                               (chi2 > chi2_limit || (_require_speed_gate && speed > _zupt_max_velocity)));
+  const bool rejected = rejected_local || !anchor_stationary;
   if (rejected) {
+    reset_stationary_anchor(state);
+    if (last_zupt_count > 0) {
+      const Eigen::MatrixXd Pv = StateHelper::get_marginal_covariance(state, {state->_imu->v()});
+      PRINT_INFO("[ZUPT-RELEASE]: sensor_stamp_s=%.9f state_stamp_s=%.9f gap_s=%.9f accepted_count=%d "
+                 "speed_mps=%.9f std_vz=%.9f ba_z=%.9f full_predict=%d\n",
+                 timestamp, state->_timestamp, timestamp-state->_timestamp, last_zupt_count,
+                 speed, std::sqrt(Pv(2,2)), state->_imu->bias_a()(2), _full_state_propagation);
+    }
     last_zupt_state_timestamp = 0.0;
     last_zupt_count = 0;
     if (_require_visual_stationary) {
       PRINT_INFO(YELLOW "[ZUPT]: rejected sensor_stamp_s=%.9f policy=visual_and_inertial visual_stationary=%d "
                         "inertial_stationary=%d disparity_px=%.6f matches=%d limit_px=%.6f speed_mps=%.6f "
-                        "chi2=%.6f chi2_limit=%.6f\n" RESET,
+                        "chi2=%.6f chi2_limit=%.6f speed_gate=%d\n" RESET,
                  timestamp, evidence.visual_stationary, evidence.inertial_stationary, disp_avg,
-                 num_features, _zupt_max_disparity, speed, chi2, chi2_limit);
+                 num_features, _zupt_max_disparity, speed, chi2, chi2_limit, _require_speed_gate);
     }
     PRINT_DEBUG(YELLOW "[ZUPT]: rejected |v_IinG| = %.3f (chi2 %.3f > %.3f)\n" RESET, state->_imu->vel().norm(), chi2,
                 _options.chi2_multipler * chi2_check);
+    return false;
+  }
+  // Validate coverage before any feature cleanup or state mutation.
+  if (_full_state_propagation &&
+      (!(time1 > time0) || !std::isfinite(dt_summed) || std::abs(dt_summed-(time1-time0)) > 1e-4)) {
+    reset_stationary_anchor(state);
     return false;
   }
   PRINT_INFO(CYAN "[ZUPT]: accepted |v_IinG| = %.3f (chi2 %.3f < %.3f) sensor_stamp_s=%.9f "
@@ -291,7 +356,80 @@ bool UpdaterZeroVelocity::try_update(std::shared_ptr<State> state, double timest
   // Else we are good, update the system
   // 1) update with our IMU measurements directly
   // 2) propagate and then explicitly say that our ori, pos, and vel should be zero
-  if (!explicitly_enforce_zero_motion) {
+  if (_full_state_propagation) {
+    // The stationary decision above is read-only. Once accepted, perform the
+    // SAME q/p/v/bias and covariance prediction as the moving branch, without
+    // creating a clone for a frame whose geometry will not be consumed.
+    // Apply only a velocity observation: using these same IMU samples again
+    // as independent gravity/gyro measurements would double-count them.
+    const double state_time_before = state->_timestamp;
+    const Eigen::Vector3d p_before = state->_imu->pos();
+    if (_stationary_orientation && state->_clones_IMU.count(_stationary_anchor_stamp) == 0) {
+      _stationary_anchor_stamp = state->_timestamp;
+      _stationary_anchor_owned = state->_clones_IMU.count(_stationary_anchor_stamp) == 0;
+      if (_stationary_anchor_owned) StateHelper::augment_clone(state, Eigen::Vector3d::Zero());
+    }
+    _prop->propagate_and_clone(state, timestamp, false);
+    const Eigen::Vector3d v_pred = state->_imu->vel();
+    const Eigen::Vector3d ba_pred = state->_imu->bias_a();
+    const Eigen::MatrixXd Pv = StateHelper::get_marginal_covariance(state, {state->_imu->v()});
+    Hx_order = {state->_imu->v()};
+    H = Eigen::Matrix3d::Identity();
+    res = -v_pred;
+    R = (_velocity_sigma * _velocity_sigma) * Eigen::Matrix3d::Identity();
+    if (_stationary_orientation) {
+      const auto anchor = state->_clones_IMU.at(_stationary_anchor_stamp);
+      const Eigen::Vector3d phi = log_so3(anchor->Rot() * state->_imu->Rot().transpose());
+      // JPL local errors: R' = Exp(-dtheta) R. For h=Log(Rc Ra^T),
+      // z-h = Log(Ra Rc^T), Ha=Jl^{-1}(phi), Hc=-Jr^{-1}(phi).
+      // Linearize BOTH rotations at FEJ, preserving the common yaw gauge.
+      const Eigen::Vector3d phi_jac = state->_options.do_fej
+          ? log_so3(anchor->Rot_fej() * state->_imu->Rot_fej().transpose()) : phi;
+      Hx_order = {anchor->q(), state->_imu->q(), state->_imu->v()};
+      H = Eigen::MatrixXd::Zero(6, 9);
+      H.block<3,3>(0,0) = Jl_so3(phi_jac).inverse();
+      H.block<3,3>(0,3) = -Jr_so3(phi_jac).inverse();
+      H.block<3,3>(3,6).setIdentity();
+      res = Eigen::VectorXd::Zero(6);
+      res.head<3>() = phi;
+      res.tail<3>() = -v_pred;
+      R = Eigen::MatrixXd::Zero(6,6);
+      R.topLeftCorner<3,3>() = std::pow(_stationary_orientation_sigma_rad,2) * Eigen::Matrix3d::Identity();
+      R.bottomRightCorner<3,3>() = std::pow(_velocity_sigma,2) * Eigen::Matrix3d::Identity();
+    }
+    StateHelper::EKFUpdate(state, Hx_order, H, res, R);
+    PRINT_INFO("[ZUPT-PREDICT]: sensor_stamp_s=%.9f dt_s=%.9f imu_dt_s=%.9f "
+               "speed_pred_mps=%.9f speed_after_mps=%.9f std_vz_pred=%.9f "
+               "dp_m=%.9f dba_mps2=%.9f\n",
+               timestamp, timestamp-state_time_before, dt_summed, v_pred.norm(),
+               state->_imu->vel().norm(), std::sqrt(Pv(2,2)),
+               (state->_imu->pos()-p_before).norm(), (state->_imu->bias_a()-ba_pred).norm());
+
+  } else if (!explicitly_enforce_zero_motion) {
+
+    // Only after the unchanged visual AND inertial decision has accepted the
+    // sample, optionally observe global velocity as zero. The normal IMU
+    // stationarity residual has no direct velocity Jacobian. Append one
+    // observation per camera update (not per IMU sample), with independent
+    // m/s noise, and let the EKF update all cross-covariances consistently.
+    if (_velocity_sigma > 0.0) {
+      const int imu_rows = H.rows();
+      const int imu_cols = H.cols();
+      Eigen::MatrixXd augmented_H = Eigen::MatrixXd::Zero(imu_rows + 3, imu_cols + 3);
+      augmented_H.topLeftCorner(imu_rows, imu_cols) = H;
+      augmented_H.bottomRightCorner(3, 3).setIdentity();
+      Eigen::VectorXd augmented_res = Eigen::VectorXd::Zero(imu_rows + 3);
+      augmented_res.head(imu_rows) = res;
+      augmented_res.tail(3) = -state->_imu->vel();
+      Eigen::MatrixXd augmented_R = Eigen::MatrixXd::Zero(imu_rows + 3, imu_rows + 3);
+      augmented_R.topLeftCorner(imu_rows, imu_rows) = R;
+      augmented_R.bottomRightCorner(3, 3) =
+          (_velocity_sigma * _velocity_sigma) * Eigen::Matrix3d::Identity();
+      Hx_order.push_back(state->_imu->v());
+      H = std::move(augmented_H);
+      res = std::move(augmented_res);
+      R = std::move(augmented_R);
+    }
 
     // Next propagate the biases forward in time
     // NOTE: G*Qd*G^t = dt*Qd*dt = dt*Qc
@@ -306,6 +444,10 @@ bool UpdaterZeroVelocity::try_update(std::shared_ptr<State> state, double timest
     // Finally move the state time forward
     StateHelper::EKFUpdate(state, Hx_order, H, res, R);
     state->_timestamp = timestamp;
+    if (_velocity_sigma > 0.0) {
+      PRINT_INFO(CYAN "[ZUPT-VEL]: sensor_stamp_s=%.9f speed_before_mps=%.6f speed_after_mps=%.6f sigma_mps=%.6f\n" RESET,
+                 timestamp, speed, state->_imu->vel().norm(), _velocity_sigma);
+    }
 
   } else {
 

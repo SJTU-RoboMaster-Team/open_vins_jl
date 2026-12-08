@@ -23,6 +23,8 @@
 #define OV_MSCKF_UPDATER_OPTIONS_H
 
 #include "utils/print.h"
+#include <limits>
+#include <cstddef>
 
 namespace ov_msckf {
 
@@ -39,6 +41,16 @@ struct UpdaterOptions {
 
   /// Covariance for our raw pixel measurements
   double sigma_pix_sq = 1;
+
+  // Experimental heuristic, disabled by default. Not a statistical acceptance test.
+  bool sparse_correction_guard = false;
+  int sparse_correction_max_features = 2;
+  double sparse_correction_max_position_m = 0.05;
+
+  double sparse_position_limit(size_t accepted_features) const {
+    return sparse_correction_guard && accepted_features <= static_cast<size_t>(sparse_correction_max_features)
+        ? sparse_correction_max_position_m : std::numeric_limits<double>::infinity();
+  }
 
   /// Nice print function of what parameters we have loaded
   void print() {

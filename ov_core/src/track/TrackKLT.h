@@ -23,6 +23,7 @@
 #define OV_CORE_TRACK_KLT_H
 
 #include "TrackBase.h"
+#include "StereoMatchFilter.h"
 
 namespace ov_core {
 
@@ -61,6 +62,9 @@ public:
    * @param message Contains our timestamp, images, and camera ids
    */
   void feed_new_camera(const CameraData &message) override;
+
+  // Configure once before feeding frames. Disabled defaults preserve baseline.
+  void set_stereo_match_filter(const StereoMatchFilterOptions &options);
 
 protected:
   /**
@@ -130,6 +134,25 @@ protected:
    */
   void perform_matching(const std::vector<cv::Mat> &img0pyr, const std::vector<cv::Mat> &img1pyr, std::vector<cv::KeyPoint> &pts0,
                         std::vector<cv::KeyPoint> &pts1, size_t id0, size_t id1, std::vector<uchar> &mask_out);
+
+  // Check new stereo candidates without changing the proposed endpoints.
+  std::vector<uchar> screen_stereo_associations(const std::vector<cv::Mat> &left_pyramid,
+      const std::vector<cv::Mat> &right_pyramid, const std::vector<cv::Point2f> &left,
+      const std::vector<cv::Point2f> &right, const std::vector<uchar> &forward_status,
+      bool existing_endpoints);
+  void revalidate_current_stereo_pairs(const std::vector<cv::Mat> &left_pyramid,
+      const std::vector<cv::Mat> &right_pyramid, const std::vector<cv::KeyPoint> &left,
+      const std::vector<cv::KeyPoint> &right, const std::vector<std::size_t> &left_ids,
+      std::vector<std::size_t> &right_ids, const std::vector<uchar> &left_valid, const std::vector<uchar> &right_valid);
+  void audit_stereo_filter(double stamp);
+  StereoMatchFilterOptions stereo_match_filter_;
+  // Only the explicitly configured pair can use these optional checks; its
+  // two existing feed mutexes protect these per-frame counters.
+  struct StereoFrameAudit {
+    std::size_t seed_candidates = 0, seed_accepted = 0;
+    std::size_t current_candidates = 0, current_accepted = 0, split_right_ids = 0;
+    std::size_t invalid = 0, forward_backward = 0, epipolar = 0, disparity = 0;
+  } stereo_frame_audit_;
 
   // Parameters for our FAST grid detector
   int threshold;

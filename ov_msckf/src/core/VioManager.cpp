@@ -31,6 +31,7 @@
 #include "types/Landmark.h"
 #include "types/LandmarkRepresentation.h"
 #include "utils/opencv_lambda_body.h"
+#include "utils/feature_selection_policy.h"
 #include "utils/print.h"
 #include "utils/sensor_data.h"
 
@@ -166,6 +167,11 @@ VioManager::VioManager(VioManagerOptions &params_) : thread_init_running(false),
 
   // Nice debug
   this->params = params_;
+  if (params.max_slam_in_init < 0)
+    throw std::invalid_argument("max_slam_in_init must be nonnegative (zero is unlimited)");
+  PRINT_INFO("[SLAM-INIT-BUDGET]: maximum_new_landmarks_per_frame=%d (0=unlimited)\n", params.max_slam_in_init);
+  if (params.zupt_full_state_propagation && params.state_options.do_calib_camera_timeoffset)
+    throw std::invalid_argument("offline full-predict ZUPT currently requires fixed camera-IMU time calibration");
   params.print_and_load_estimator();
   params.print_and_load_noise();
   params.print_and_load_state();
@@ -243,6 +249,35 @@ VioManager::VioManager(VioManagerOptions &params_) : thread_init_running(false),
     trackFEATS = std::shared_ptr<TrackBase>(new TrackKLT(state->_cam_intrinsics_cameras, init_max_features,
                                                          state->_options.max_aruco_features, params.use_stereo, params.histogram_method,
                                                          params.fast_threshold, params.grid_x, params.grid_y, params.min_px_dist));
+    if (params.stereo_match_filter) {
+      if (!params.use_stereo || !params.stereo_rectified_input || params.state_options.num_cameras != 2)
+        throw std::invalid_argument("stereo match filter requires explicit rectified two-camera stereo input");
+      const auto &ext0 = state->_calib_IMUtoCAM.at(0);
+      const auto &ext1 = state->_calib_IMUtoCAM.at(1);
+      const Eigen::Matrix3d R10 = ext1->Rot() * ext0->Rot().transpose();
+      const Eigen::Vector3d t10 = ext1->pos() - R10 * ext0->pos();
+      const Eigen::VectorXd k0 = state->_cam_intrinsics_cameras.at(0)->get_value();
+      const Eigen::VectorXd k1 = state->_cam_intrinsics_cameras.at(1)->get_value();
+      if ((R10-Eigen::Matrix3d::Identity()).norm() > 1e-6 || t10(0) >= -1e-6 ||
+          t10.tail<2>().norm() > 1e-6 || (k0-k1).norm() > 1e-6 ||
+          k0.tail(4).norm() > 1e-10 || params.state_options.do_calib_camera_pose ||
+          params.state_options.do_calib_camera_intrinsics)
+        throw std::invalid_argument("stereo match filter needs fixed, same-intrinsic, undistorted horizontal rectification with right camera on +X");
+      ov_core::StereoMatchFilterOptions filter;
+      filter.seed_forward_backward = true;
+      filter.rectified_epipolar = true;
+      filter.rectified_disparity = true;
+      filter.revalidate_existing = true;
+      filter.rectified_input = true;
+      filter.rectified_left_camera = 0;
+      filter.rectified_right_camera = 1;
+      filter.forward_backward_max_error_px = 1.0;
+      filter.rectified_max_vertical_error_px = 1.5;
+      filter.rectified_min_disparity_px = 0.25;
+      filter.rectified_disparity_sign = 1;
+      std::dynamic_pointer_cast<TrackKLT>(trackFEATS)->set_stereo_match_filter(filter);
+    }
+
   } else {
     trackFEATS = std::shared_ptr<TrackBase>(new TrackDescriptor(
         state->_cam_intrinsics_cameras, init_max_features, state->_options.max_aruco_features, params.use_stereo, params.histogram_method,
@@ -270,7 +305,9 @@ VioManager::VioManager(VioManagerOptions &params_) : thread_init_running(false),
     updaterZUPT = std::make_shared<UpdaterZeroVelocity>(params.zupt_options, params.imu_noises, trackFEATS->get_feature_database(),
                                                         propagator, params.gravity_mag, params.zupt_max_velocity,
                                                         params.zupt_noise_multiplier, params.zupt_max_disparity,
-                                                        params.zupt_require_visual_stationary);
+                                                        params.zupt_require_visual_stationary, params.zupt_velocity_sigma,
+                                                        params.zupt_require_speed_gate, params.zupt_full_state_propagation,
+                                                          params.zupt_stationary_orientation, params.zupt_stationary_orientation_sigma_rad);
   }
   if (params.use_range_aid) {
     updaterRange = std::make_shared<UpdaterRange>(params.range_aid);
@@ -395,7 +432,9 @@ void VioManager::feed_measurement_simulation(double timestamp, const std::vector
       updaterZUPT = std::make_shared<UpdaterZeroVelocity>(params.zupt_options, params.imu_noises, trackFEATS->get_feature_database(),
                                                           propagator, params.gravity_mag, params.zupt_max_velocity,
                                                           params.zupt_noise_multiplier, params.zupt_max_disparity,
-                                                          params.zupt_require_visual_stationary);
+                                                          params.zupt_require_visual_stationary, params.zupt_velocity_sigma,
+                                                          params.zupt_require_speed_gate, params.zupt_full_state_propagation,
+                                                          params.zupt_stationary_orientation, params.zupt_stationary_orientation_sigma_rad);
     }
     PRINT_WARNING(RED "[SIM]: casting our tracker to a TrackSIM object!\n" RESET);
   }
@@ -611,13 +650,20 @@ void VioManager::do_feature_propagate_update(const ov_core::CameraData &message)
   std::vector<std::shared_ptr<Feature>> feats_lost, feats_marg, feats_slam;
   feats_lost = trackFEATS->get_feature_database()->features_not_containing_newer(state->_timestamp, false, true);
 
-  // Don't need to get the oldest features until we reach our max number of clones
-  if ((int)state->_clones_IMU.size() > state->_options.max_clone_size || (int)state->_clones_IMU.size() > 5) {
+  // Optionally retain still-visible oldest-clone tracks until that pose must
+  // leave the window. The lost-track query above remains independent.
+  if (select_oldest_track_candidates(state->_clones_IMU.size(), state->_options.max_clone_size,
+                                    params.delay_oldest_track_until_marginalization)) {
     feats_marg = trackFEATS->get_feature_database()->features_containing(state->margtimestep(), false, true);
     if (trackARUCO != nullptr && message.timestamp - startup_time >= params.dt_slam_delay) {
       feats_slam = trackARUCO->get_feature_database()->features_containing(state->margtimestep(), false, true);
     }
   }
+
+  // Diagnostic: separate the three MSCKF candidate sources from the tracker DB.
+  PRINT_DEBUG(YELLOW "[CAND]: stamp=%.9f clones=%zu marg=%.9f lost=%zu marg_feats=%zu db=%zu\n" RESET,
+              message.timestamp, state->_clones_IMU.size(), state->margtimestep(), feats_lost.size(),
+              feats_marg.size(), trackFEATS->get_feature_database()->size());
 
   // Remove any lost features that were from other image streams
   // E.g: if we are cam1 and cam0 has not processed yet, we don't want to try to use those in the update yet
@@ -687,6 +733,14 @@ void VioManager::do_feature_propagate_update(const ov_core::CameraData &message)
     // Get the total amount to add, then the max amount that we can add given our marginalize feature array
     int amount_to_add = (state->_options.max_slam_features + curr_aruco_tags) - (int)state->_features_SLAM.size();
     int valid_amount = (amount_to_add > (int)feats_maxtracks.size()) ? (int)feats_maxtracks.size() : amount_to_add;
+    if (params.max_slam_in_init > 0 && valid_amount > params.max_slam_in_init) {
+      PRINT_INFO("[SLAM-INIT-BUDGET]: sensor_stamp_s=%.9f ready=%d promoted=%d retained_for_msckf=%d\n",
+                 message.timestamp, valid_amount, params.max_slam_in_init, valid_amount-params.max_slam_in_init);
+      // Unpromoted tracks remain in feats_maxtracks: the normal MSCKF path
+      // below can consume their observations, or retain unselected histories
+      // for the next frame. Do not erase a whole batch just to save CPU.
+      valid_amount = params.max_slam_in_init;
+    }
     // If we have at least 1 that we can add, lets add it!
     // Note: we remove them from the feat_marg array since we don't want to reuse information...
     if (valid_amount > 0) {

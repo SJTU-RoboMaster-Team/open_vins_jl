@@ -32,6 +32,8 @@
 #include "utils/print.h"
 #include "utils/quat_ops.h"
 
+#include <algorithm>
+
 #include <boost/date_time/posix_time/posix_time.hpp>
 #include <boost/math/distributions/chi_squared.hpp>
 
@@ -57,9 +59,22 @@ UpdaterMSCKF::UpdaterMSCKF(UpdaterOptions &options, ov_core::FeatureInitializerO
 
 void UpdaterMSCKF::update(std::shared_ptr<State> state, std::vector<std::shared_ptr<Feature>> &feature_vec) {
 
+  const size_t input_count = feature_vec.size();
+  size_t insufficient_count = 0, triangulation_failed = 0, refinement_failed = 0;
+  size_t chi2_rejected = 0, accepted_count = 0;
+  size_t meas_sum = 0, meas_max = 0;
+  const auto print_counts = [&](const char *result) {
+    PRINT_DEBUG("[MSCKF-COUNTS]: timestamp=%.9f input=%zu insufficient=%zu tri_failed=%zu refine_failed=%zu chi2_rejected=%zu "
+                "accepted=%zu meas_sum=%zu meas_max=%zu result=%s\n",
+                state ? state->_timestamp : -1.0, input_count, insufficient_count, triangulation_failed, refinement_failed,
+                chi2_rejected, accepted_count, meas_sum, meas_max, result);
+  };
+
   // Return if no features
-  if (feature_vec.empty())
+  if (feature_vec.empty()) {
+    print_counts("empty_input");
     return;
+  }
 
   // Start timing
   boost::posix_time::ptime rT0, rT1, rT2, rT3, rT4, rT5;
@@ -85,7 +100,10 @@ void UpdaterMSCKF::update(std::shared_ptr<State> state, std::vector<std::shared_
     }
 
     // Remove if we don't have enough
+    meas_sum += (size_t)std::max(0, ct_meas);
+    meas_max = std::max(meas_max, (size_t)std::max(0, ct_meas));
     if (ct_meas < 2) {
+      insufficient_count++;
       (*it0)->to_delete = true;
       it0 = feature_vec.erase(it0);
     } else {
@@ -128,12 +146,19 @@ void UpdaterMSCKF::update(std::shared_ptr<State> state, std::vector<std::shared_
 
     // Gauss-newton refine the feature
     bool success_refine = true;
-    if (initializer_feat->config().refine_features) {
+    if (success_tri && initializer_feat->config().refine_features) {
       success_refine = initializer_feat->single_gaussnewton(*it1, clones_cam);
     }
 
+    // Count each failed stage only when that stage was attempted.
+    triangulation_failed += !success_tri;
+    refinement_failed += !success_refine;
+
     // Remove the feature if not a success
     if (!success_tri || !success_refine) {
+      PRINT_DEBUG("[GEOMETRY-REJECT]: update_stamp=%.9f feature_id=%zu anchor_stamp=%.9f triangulation_ok=%d refinement_attempted=%d refinement_ok=%d\n",
+                  state->_timestamp, (*it1)->featid, (*it1)->anchor_clone_timestamp, success_tri,
+                  success_tri && initializer_feat->config().refine_features, success_refine);
       (*it1)->to_delete = true;
       it1 = feature_vec.erase(it1);
       continue;
@@ -223,6 +248,7 @@ void UpdaterMSCKF::update(std::shared_ptr<State> state, std::vector<std::shared_
 
     // Check if we should delete or not
     if (chi2 > _options.chi2_multipler * chi2_check) {
+      chi2_rejected++;
       (*it2)->to_delete = true;
       it2 = feature_vec.erase(it2);
       // PRINT_DEBUG("featid = %d\n", feat.featid);
@@ -252,6 +278,7 @@ void UpdaterMSCKF::update(std::shared_ptr<State> state, std::vector<std::shared_
     // Append our residual and move forward
     res_big.block(ct_meas, 0, res.rows(), 1) = res;
     ct_meas += res.rows();
+    accepted_count++;
     it2++;
   }
   rT3 = boost::posix_time::microsec_clock::local_time();
@@ -264,6 +291,7 @@ void UpdaterMSCKF::update(std::shared_ptr<State> state, std::vector<std::shared_
 
   // Return if we don't have anything and resize our matrices
   if (ct_meas < 1) {
+    print_counts("no_measurements");
     return;
   }
   assert(ct_meas <= max_meas_size);
@@ -274,6 +302,7 @@ void UpdaterMSCKF::update(std::shared_ptr<State> state, std::vector<std::shared_
   // 5. Perform measurement compression
   UpdaterHelper::measurement_compress_inplace(Hx_big, res_big);
   if (Hx_big.rows() < 1) {
+    print_counts("empty_compression");
     return;
   }
   rT4 = boost::posix_time::microsec_clock::local_time();
@@ -282,8 +311,20 @@ void UpdaterMSCKF::update(std::shared_ptr<State> state, std::vector<std::shared_
   Eigen::MatrixXd R_big = _options.sigma_pix_sq * Eigen::MatrixXd::Identity(res_big.rows(), res_big.rows());
 
   // 6. With all good features update the state
-  StateHelper::EKFUpdate(state, Hx_order_big, Hx_big, res_big, R_big);
+  double proposed_position_step = 0;
+  if (!StateHelper::EKFUpdate(state, Hx_order_big, Hx_big, res_big, R_big,
+      _options.sparse_position_limit(feature_vec.size()),
+      &proposed_position_step)) {
+    PRINT_WARNING("[MSCKF-GUARD]: stamp=%.9f features=%zu proposed_position_m=%.6f limit_m=%.6f rejected_before_mutation=1\n",
+                  state->_timestamp, feature_vec.size(), proposed_position_step, _options.sparse_correction_max_position_m);
+    // Observations are already marked consumed above. Never reuse them or report them accepted.
+    feature_vec.clear();
+    accepted_count = 0;
+    print_counts("sparse_correction_rejected");
+    return;
+  }
   rT5 = boost::posix_time::microsec_clock::local_time();
+  print_counts("updated");
 
   // Debug print timing information
   PRINT_ALL("[MSCKF-UP]: %.4f seconds to clean\n", (rT1 - rT0).total_microseconds() * 1e-6);

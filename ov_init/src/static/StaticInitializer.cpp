@@ -20,6 +20,7 @@
  */
 
 #include "StaticInitializer.h"
+#include "StaticGravityGate.h"
 
 #include "utils/helper.h"
 
@@ -116,6 +117,15 @@ bool StaticInitializer::initialize(double &timestamp, Eigen::MatrixXd &covarianc
     PRINT_INFO(YELLOW "[init-s]: to much IMU excitation, above threshold %.3f,%.3f > %.3f\n" RESET, a_var_2to1, a_var_1to0,
                params.init_imu_thresh);
     return false;
+  }
+
+  if (!wait_for_jerk) {
+    const double previous_norm = a_avg_2to1.norm();
+    const double recent_norm = a_avg_1to0.norm();
+    const bool credible = static_gravity_credible(previous_norm, recent_norm, params.gravity_mag);
+    PRINT_INFO("ZTRACE [\"init_gravity_upper10p3\",%.9f,%.9f,%.9f,%d]\n", newesttime, previous_norm,
+               recent_norm, credible ? 1 : 0);
+    if (!credible) return false;
   }
 
   // Get rotation with z axis aligned with -g (z_in_G=0,0,1)

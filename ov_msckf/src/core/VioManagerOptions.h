@@ -81,6 +81,14 @@ struct VioManagerOptions {
   /// Delay, in seconds, that we should wait from init before we start estimating SLAM features
   double dt_slam_delay = 2.0;
 
+  /// Zero retains the legacy unlimited promotion batch. Positive values bound
+  /// new landmark initializations per frame, without shortening track history.
+  int max_slam_in_init = 0;
+
+  /// Opt-in: select oldest-clone tracks only when that clone will be marginalized.
+  /// False retains the legacy early selection after more than five clones.
+  bool delay_oldest_track_until_marginalization = false;
+
   /// If we should try to use zero velocity update
   bool try_zupt = false;
 
@@ -95,6 +103,24 @@ struct VioManagerOptions {
 
   /// Opt-in: require both visual stationary evidence and the IMU/velocity gates.
   bool zupt_require_visual_stationary = false;
+
+  /// Optional zero-velocity observation standard deviation (m/s); zero disables.
+  /// Requires zupt_require_visual_stationary, and never bypasses its BOTH gate.
+  double zupt_velocity_sigma = 0.0;
+
+  /// Opt-out: use the current speed estimate as a stationary gate. The speed is
+  /// the state a zero-velocity update corrects, so a hard gate blocks recovery
+  /// from any velocity error; disabling it requires zupt_velocity_sigma > 0.
+  bool zupt_require_speed_gate = true;
+
+  /// Experimental offline candidate: complete predict + zero-velocity-only update.
+  bool zupt_full_state_propagation = false;
+  bool zupt_stationary_orientation = false;
+  double zupt_stationary_orientation_sigma_rad = 0.005;
+
+  /// Requires rectified stereo images and an explicitly positive disparity order.
+  bool stereo_match_filter = false;
+  bool stereo_rectified_input = false;
 
   /// If we should only use the zupt at the very beginning static initialization phase
   bool zupt_only_at_beginning = false;
@@ -129,11 +155,20 @@ struct VioManagerOptions {
     init_options.print_and_load(parser);
     if (parser != nullptr) {
       parser->parse_config("dt_slam_delay", dt_slam_delay);
+      parser->parse_config("max_slam_in_init", max_slam_in_init, false);
+      parser->parse_config("delay_oldest_track_until_marginalization", delay_oldest_track_until_marginalization, false);
       parser->parse_config("try_zupt", try_zupt);
       parser->parse_config("zupt_max_velocity", zupt_max_velocity);
       parser->parse_config("zupt_noise_multiplier", zupt_noise_multiplier);
       parser->parse_config("zupt_max_disparity", zupt_max_disparity);
       parser->parse_config("zupt_require_visual_stationary", zupt_require_visual_stationary, false);
+      parser->parse_config("zupt_velocity_sigma", zupt_velocity_sigma, false);
+      parser->parse_config("zupt_require_speed_gate", zupt_require_speed_gate, false);
+      parser->parse_config("zupt_full_state_propagation", zupt_full_state_propagation, false);
+      parser->parse_config("zupt_stationary_orientation", zupt_stationary_orientation, false);
+      parser->parse_config("zupt_stationary_orientation_sigma_rad", zupt_stationary_orientation_sigma_rad, false);
+      parser->parse_config("stereo_match_filter", stereo_match_filter, false);
+      parser->parse_config("stereo_rectified_input", stereo_rectified_input, false);
       parser->parse_config("zupt_only_at_beginning", zupt_only_at_beginning);
       parser->parse_config("use_range_aid", use_range_aid, false);
       parser->parse_config("range_topic", range_topic, false);
@@ -177,11 +212,16 @@ struct VioManagerOptions {
       }
     }
     PRINT_DEBUG("  - dt_slam_delay: %.1f\n", dt_slam_delay);
+    PRINT_DEBUG("  - delay_oldest_track_until_marginalization?: %d\n", delay_oldest_track_until_marginalization);
     PRINT_DEBUG("  - zero_velocity_update: %d\n", try_zupt);
     PRINT_DEBUG("  - zupt_max_velocity: %.2f\n", zupt_max_velocity);
     PRINT_DEBUG("  - zupt_noise_multiplier: %.2f\n", zupt_noise_multiplier);
     PRINT_DEBUG("  - zupt_max_disparity: %.4f\n", zupt_max_disparity);
     PRINT_DEBUG("  - zupt_require_visual_stationary?: %d\n", zupt_require_visual_stationary);
+    PRINT_DEBUG("  - zupt_velocity_sigma (m/s, 0=disabled): %.6f\n", zupt_velocity_sigma);
+    PRINT_DEBUG("  - zupt_require_speed_gate?: %d\n", zupt_require_speed_gate);
+    PRINT_INFO("  - zupt_full_state_propagation: %d; stereo_match_filter: %d; stereo_rectified_input: %d\n",
+               zupt_full_state_propagation, stereo_match_filter, stereo_rectified_input);
     PRINT_DEBUG("  - zupt_only_at_beginning?: %d\n", zupt_only_at_beginning);
     PRINT_DEBUG("  - use_range_aid: %d\n", use_range_aid);
     if (use_range_aid) {
@@ -232,6 +272,14 @@ struct VioManagerOptions {
     imu_noises.print();
     if (parser != nullptr) {
       parser->parse_config("up_msckf_sigma_px", msckf_options.sigma_pix);
+      parser->parse_config("msckf_sparse_correction_guard", msckf_options.sparse_correction_guard, false);
+      parser->parse_config("msckf_sparse_correction_max_features", msckf_options.sparse_correction_max_features, false);
+      parser->parse_config("msckf_sparse_correction_max_position_m", msckf_options.sparse_correction_max_position_m, false);
+      if (msckf_options.sparse_correction_max_features < 1 ||
+          !std::isfinite(msckf_options.sparse_correction_max_position_m) ||
+          msckf_options.sparse_correction_max_position_m <= 0) {
+        throw std::runtime_error("Invalid MSCKF sparse correction guard thresholds");
+      }
       parser->parse_config("up_msckf_chi2_multipler", msckf_options.chi2_multipler);
       parser->parse_config("up_slam_sigma_px", slam_options.sigma_pix);
       parser->parse_config("up_slam_chi2_multipler", slam_options.chi2_multipler);
